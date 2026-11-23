@@ -90,6 +90,54 @@ TIDX_IMAGE=tidx:local TIDX_PLATFORM= pytest integration_tests/test_indexer.py --
 pins `linux/amd64`, so a native image is emulated anyway, or refused for having no amd64
 variant.
 
+## Replay image
+
+The `Dockerfile` builds an image that runs `integration_tests.replay` (Python 3.14, deps from
+`uv.lock`, non-root uid 10001, `tini` as PID 1). The `contracts` submodule must be checked out:
+`anchoring.py` reads `contracts/layout/` at import.
+
+```bash
+git submodule update --init contracts
+docker build --build-arg VCS_REF="$(git rev-parse HEAD)" -t nvnm-replay:"$(git rev-parse --short HEAD)" .
+```
+
+CI pushes it as `ghcr.io/nvnm-chain/nvnm-next-e2e`, tagged with the commit's short SHA.
+
+The arguments are those of `python -m integration_tests.replay`. The default is `--help`.
+
+```bash
+# read-only: id,name CSV of the registries on the node
+docker run --rm -e TEMPO_RPC=http://host.docker.internal:8545 nvnm-replay:<tag> ids
+
+# signs: key from a file (REPLAY_KEY_FILE), the export mounted read-only
+docker run --rm \
+  -e TEMPO_RPC=http://host.docker.internal:8545 \
+  -e NVNMCHAIN_EXPORT_DIR=/data/mainnet-full-export \
+  -e REPLAY_KEY_FILE=/secrets/replay-key \
+  -e REPLAY_PER_BLOCK=2 \
+  -v "$PWD/mainnet-full-export:/data/mainnet-full-export:ro" \
+  -v "$PWD/replay-key:/secrets/replay-key:ro" \
+  nvnm-replay:<tag> records --ramp 2026-12-01:25000
+```
+
+| Variable | Meaning |
+|---|---|
+| `TEMPO_RPC` | node JSON-RPC (default `http://127.0.0.1:8545`) |
+| `NVNMCHAIN_EXPORT_DIR` | unpacked export (`registries.json`, `manifest.json`) |
+| `NVNMCHAIN_API` | old chain API (default `https://api.nvnmchain.io`) |
+| `REPLAY_KEY`, `REPLAY_KEY_FILE` | the signing key, or a file holding it |
+| `REPLAY_PER_BLOCK` | as in `systemd/replay.env.example`; default 512 |
+| `REPLAY_WRITERS` | as in `--help` |
+
+`REPLAY_REGISTRIES` is not read by replay: `systemd/replay@.service` expands it into
+positional arguments. In a container, pass registries as arguments after the command, for example
+`records us-ca1 --ramp 2026-11-24:25000` (Kubernetes: `args: ["records", "us-ca1", "--ramp", "$(REPLAY_RAMP)"]`).
+
+The image writes nothing to its filesystem except through Python's `multiprocessing` (`/dev/shm`,
+`/tmp`). With `readOnlyRootFilesystem: true`, mount an `emptyDir` at `/tmp`. `os.cpu_count()` sees the
+node's cores, not the pod's limit, and replay starts 4 fewer workers than it counts. Set
+`PYTHON_CPU_COUNT` to the pod's CPU limit plus 4.
+
 ## Markers
 
 - `tempo` — tempo-native features (TIP-20, AA tx, nonces, fees, DEX)

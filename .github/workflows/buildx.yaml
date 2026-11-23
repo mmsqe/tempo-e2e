@@ -1,0 +1,49 @@
+name: Docker Buildx - Standard
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+env:
+  REGISTRY: ${{ vars.REGISTRY || format('ghcr.io/{0}', github.repository_owner) }}
+  IMAGE_NAME: ${{ vars.IMAGE_NAME || github.event.repository.name }}
+  BUILD_ARGS: ${{ vars.BUILD_ARGS || '' }}
+  BUILD_ARCH: ${{ vars.BUILD_ARCH || 'linux/amd64' }}
+
+# Set concurrency for this workflow to cancel in-progress jobs if retriggered.
+# The github.head_ref is only available when triggered by a PR so fall back to github.run_id for other cases.
+# The github.run_id is unique for each run, giving each such invocation it's own unique concurrency group.
+# Basically, if you push to a PR branch, jobs that are still running for that PR will be cancelled.
+# But jobs started because of a merge to main or a release tag push are not cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref || github.run_id }}
+  cancel-in-progress: true
+jobs:
+
+  buildx:
+    permissions:
+      packages: write
+      contents: read
+    name: Docker Buildx
+    runs-on: ${{ vars.RUNNER_SPEC || 'ubuntu-latest' }}
+    steps:
+      # Commit of tag docker-buildx-v2.1.0, the first release with the `submodules` input; older tags ignore it.
+      # A tag name that does not look like a version (vX.Y.Z) is treated as a mutable branch ref by Wiz.
+      - uses: nvnm-tech/infra-github-actions-mantrachain/docker-buildx-v2@9f5038f86b92fd2fc1fc18b1d54f3501c9c15867 # docker-buildx-v2.1.0
+        with:
+          # The Dockerfile COPYs contracts/layout/ from the contracts submodule; without it the build fails
+          # with "/contracts/layout": not found.
+          submodules: recursive
+          container_repository: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          build_context: "."
+          build_args: ${{ env.BUILD_ARGS }}
+          registry: ${{ env.REGISTRY }}
+          registry_username: ${{ github.actor }}
+          registry_password: ${{ secrets.GITHUB_TOKEN }}
+          arch: ${{ env.BUILD_ARCH}}
+          docker_push: ${{ github.event.pull_request.head.repo.full_name == github.event.pull_request.base.repo.full_name }}

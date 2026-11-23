@@ -9,8 +9,8 @@ and checksum lookups come out as the old chain has them. A rerun resumes.
     .venv/bin/python -m integration_tests.replay revoke [REGISTRY...]
     .venv/bin/python -m integration_tests.replay verify [REGISTRY...]
 
-A REGISTRY is a court registry's id here or its name; none means every one. REPLAY_KEY signs, and the REGISTRYs
-of its `records` must be the first ones. Given
+A REGISTRY is a court registry's id here or its name; none means every one. REPLAY_KEY signs, or the key in the
+file REPLAY_KEY_FILE names, and the REGISTRYs of its `records` must be the first ones. Given
 REPLAY_WRITERS, comma-separated addresses, `grant` gives each the editor role on its share of the registries,
 balanced by rows, `records` under a writer's key writes only its share, and `revoke` takes the roles back.
 Rows come from NVNMCHAIN_EXPORT_DIR, and a court registry the old chain at NVNMCHAIN_API has written to since
@@ -33,6 +33,7 @@ import urllib.parse
 import urllib.request
 from collections import Counter
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import NoReturn
 
 from eth_abi import decode, encode
@@ -450,8 +451,11 @@ def main() -> None:
     if args.cmd == "verify":
         raise SystemExit(1 if verify(node, old, chosen, seeded) else 0)
 
-    key = os.environ["REPLAY_KEY"]
-    address = Account.from_key(key).address
+    try:
+        key = (os.getenv("REPLAY_KEY") or Path(os.environ["REPLAY_KEY_FILE"]).read_text()).strip()
+        address = Account.from_key(key).address
+    except (OSError, KeyError, ValueError):  # the error stays unprinted: its message could hold the key
+        halt("no usable key in REPLAY_KEY or REPLAY_KEY_FILE")
     creator = bech32(address)
     print(f"signing as {creator}" + ("" if creator == ADMIN else f", not {ADMIN}"), flush=True)
     # Registries and roles resume from what landed: wait out this key's pending transactions, which a node

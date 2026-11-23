@@ -1,0 +1,13 @@
+# Allowlist: only what the replay image copies or mounts. Anything else (.env, .git, .venv, data/, keys)
+# never reaches the build context.
+*
+!pyproject.toml
+!uv.lock
+!integration_tests/
+!contracts/layout/
+
+# Python caches; the image compiles its own bytecode.
+**/__pycache__
+**/*.py[cod]
+# Forge's incremental cache; reader/out/ (the built Reader artifact) stays in.
+integration_tests/reader/cache
