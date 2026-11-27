@@ -114,7 +114,6 @@ docker run --rm \
   -e TEMPO_RPC=http://host.docker.internal:8545 \
   -e NVNMCHAIN_EXPORT_DIR=/data/mainnet-full-export \
   -e REPLAY_KEY_FILE=/secrets/replay-key \
-  -e REPLAY_PER_BLOCK=2 \
   -v "$PWD/mainnet-full-export:/data/mainnet-full-export:ro" \
   -v "$PWD/replay-key:/secrets/replay-key:ro" \
   nvnm-replay:<tag> records --ramp 2026-12-01:25000
@@ -126,7 +125,7 @@ docker run --rm \
 | `NVNMCHAIN_EXPORT_DIR` | unpacked export (`registries.json`, `manifest.json`) |
 | `NVNMCHAIN_API` | old chain API (default `https://api.nvnmchain.io`) |
 | `REPLAY_KEY`, `REPLAY_KEY_FILE` | the signing key, or a file holding it |
-| `REPLAY_PER_BLOCK` | as in `systemd/replay.env.example`; default 512 |
+| `REPLAY_PER_BLOCK` | as in `--help`; default 2 |
 | `REPLAY_WRITERS` | as in `--help` |
 
 `REPLAY_REGISTRIES` is not read by replay: `systemd/replay@.service` expands it into

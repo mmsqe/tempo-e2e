@@ -7,6 +7,7 @@ and checksum lookups come out as the old chain has them. A rerun resumes.
     .venv/bin/python -m integration_tests.replay grant [REGISTRY...]
     .venv/bin/python -m integration_tests.replay records [REGISTRY...] [--ramp DATE:PER_DAY,...]
     .venv/bin/python -m integration_tests.replay revoke [REGISTRY...]
+    .venv/bin/python -m integration_tests.replay handover [REGISTRY...] --owner ADDRESS
     .venv/bin/python -m integration_tests.replay verify [REGISTRY...]
 
 A REGISTRY is a court registry's id here or its name; none means every one. REPLAY_KEY signs, or the key in the
@@ -31,7 +32,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections import Counter
+from collections import Counter, deque
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import NoReturn
@@ -50,8 +51,13 @@ from .tempo_vs_export import ADMIN, CHUNK, EXPORT, FIRST_SEEDED_ID, RECORD, VERS
 API = os.getenv("NVNMCHAIN_API", "https://api.nvnmchain.io")
 SEED_HEIGHT = 2_046_500  # the old chain's block at the export's SEEDED_AT
 BASE_FEE_CAP = 12_000_000_000  # TIP-1067's ceiling; a fee under it stalls once full blocks raise the base fee
+BASE_FEE_FLOOR = BASE_FEE_CAP // 20  # TIP-1067's floor
+FEE_GATE = BASE_FEE_FLOOR * 5 // 4  # the base fee over which a normal lane's blocks get no transactions
 TX_GAS_CAP = 30_000_000
 WINDOW = 512  # unconfirmed transactions kept in the pool, which holds 1,024 of one nonce key by default
+RESEND = 10  # seconds between resends of the oldest sent transaction while it has not landed
+STALL = 60  # seconds it may go unlanded before the run exits
+KNOWN = ("already known", "replacement transaction underpriced")  # a send the node already holds, as after a restart
 NONCE_KEY = int.from_bytes(b"replay")  # the 2D nonce key records go under
 WORKERS = max(1, (os.cpu_count() or 4) - 4)  # signers or verifiers, leaving cores to a node on the same machine
 PAGE = 200
@@ -133,14 +139,15 @@ class Node:
     def rpc(self, method: str, *params):
         return self.batch(method, [list(params)])[0]
 
-    def batch(self, method: str, params: list[list]) -> list:
+    def batch(self, method: str, params: list[list], *allowed: str) -> list:
+        """The node's results in order; an error raises, but one with an `allowed` message gives None."""
         if not params:  # a node answers an empty batch with one error, not a list
             return []
         replies = self.provider.make_batch_request([(method, p) for p in params])
         for reply in replies:
-            if "error" in reply:
+            if "error" in reply and reply["error"].get("message") not in allowed:
                 raise RuntimeError(f"{method}: {reply['error']}")
-        return [r["result"] for r in replies]
+        return [r.get("result") for r in replies]
 
     def nonce(self, address: str, block: str = "latest", nonce_key: int = 0) -> int:
         """`address`'s next nonce at `block`: the protocol's, or a 2D `nonce_key`'s."""
@@ -244,18 +251,18 @@ def packed(calls):
         yield batch
 
 
-SIGNER: tuple  # a pool worker's signer, chain id, fee, fee token and nonce key
+SIGNER: tuple  # a pool worker's signer, chain id, fee token and nonce key
 
 
-def _signer(key: str, chain_id: int, fee: int, token: str, nonce_key: int) -> None:
+def _signer(key: str, chain_id: int, token: str, nonce_key: int) -> None:
     global SIGNER
-    SIGNER = Signer(key), chain_id, fee, token, nonce_key
+    SIGNER = Signer(key), chain_id, token, nonce_key
 
 
-def _sign(job: tuple[int, list[bytes], int]) -> str:
+def _sign(job: tuple[int, list[bytes], int, int]) -> str:
     """A tempo transaction calling the contract once for each calldata, signed in a pool worker."""
-    nonce, datas, gas = job
-    signer, chain_id, fee, token, nonce_key = SIGNER
+    nonce, datas, gas, fee = job
+    signer, chain_id, token, nonce_key = SIGNER
     tx = Builder().chain_id(chain_id).gas_limit(gas).max_fee_per_gas(fee).max_priority_fee_per_gas(0)
     tx = tx.nonce(nonce).nonce_key(nonce_key).fee_token(token)
     for data in datas:
@@ -301,8 +308,9 @@ def send(node: Node, key: str, calls, per_block: int, label: str, pace=None, non
     block ahead so each goes out as its block starts. A lane far wider than one transaction is filled by declared gas
     anyway, so there every transaction declares the cap and packs calls under it by their bounds; a normal lane needs
     each call's estimate to fit several a block. `pace(now)`, the records this run may have sent by `now`, holds the
-    calls to it. The transactions take `nonce_key`'s nonces from `nonce` on: by default the protocol's, from its
-    next free one."""
+    calls to it. On a normal lane a block whose base fee is over FEE_GATE gets none: the replay waits out a busy
+    chain, and what the pace owes goes out once the fee falls. The transactions take `nonce_key`'s nonces from
+    `nonce` on: by default the protocol's, from its next free one."""
     address = Account.from_key(key).address
     chain_id = int(node.rpc("eth_chainId"), 16)
     fee = max(2 * int(node.rpc("eth_gasPrice"), 16), BASE_FEE_CAP)
@@ -316,18 +324,47 @@ def send(node: Node, key: str, calls, per_block: int, label: str, pace=None, non
     call = {"from": address, "to": ANCHORING_ADDRESS, "nonceKey": hex(nonce_key)}
     nonce = node.nonce(address, "pending") if nonce is None else nonce
     checked = int(node.rpc("eth_blockNumber"), 16)
-    last_block, budget, sent, start, signed = None, 0, 0, time.time(), []
-    with multiprocessing.Pool(WORKERS, _signer, (key, chain_id, fee, token, nonce_key)) as pool:
+    last_block, budget, sent, start, signed, held = None, 0, 0, time.time(), [], 0
+    flying, seen, since, tries, dearer = deque(), nonce, time.time(), 0, fee  # jobs sent and not landed, oldest first
+
+    def landed() -> int:
+        """The key's next nonce on chain. A resend is dearer, so it replaces the copy the node holds at that nonce,
+        which a pool before tempo#9266 can park for good."""
+        nonlocal seen, since, tries, dearer
+        now = node.nonce(address, nonce_key=nonce_key)
+        for _ in range(min(now - seen, len(flying))):
+            flying.popleft()
+        if now != seen or not flying:
+            seen, since, tries, dearer = now, time.time(), 0, fee
+        elif (waited := time.time() - since) > STALL:
+            sys.exit(f"{label}: nonce {now} has not landed in {STALL}s, though sent again {tries} times")
+        elif waited > RESEND * (tries + 1):
+            tries += 1
+            for _ in range(STALL // RESEND):  # enough to pass the copy a stalled run left
+                dearer = dearer * 11 // 10 + 1  # a replacement needs 10% more than what it replaces
+                if node.batch("eth_sendRawTransaction", [[pool.apply(_sign, [(*flying[0], dearer)])]], *KNOWN)[0]:
+                    print(f"{label}: nonce {now} resent at {dearer / fee:.2f}x the fee after {waited:.0f}s", flush=True)
+                    break
+        return now
+
+    with multiprocessing.Pool(WORKERS, _signer, (key, chain_id, token, nonce_key)) as pool:
         while True:
             block = int(node.rpc("eth_blockNumber"), 16)
             if block != last_block:
                 last_block, budget = block, per_block
                 checked = node.check(address, checked, block)
+                if not lifted:  # a rehearsal's wide lane pays the cap by design
+                    base_fee = int(node.rpc("eth_getBlockByNumber", hex(block), False)["baseFeePerGas"], 16)
+                    if FEE_GATE < base_fee <= BASE_FEE_CAP:  # a fixed pre-T7 fee, over the cap, never falls
+                        budget, held = 0, held + 1
+                    # What is in the pool lands whatever the fee, so it holds at most per_block.
+                    budget = max(0, budget - (nonce - len(signed) - landed()))
             out, signed = signed[:budget], signed[budget:]
-            for i in range(0, len(out), 250):
-                node.batch("eth_sendRawTransaction", [[raw] for raw in out[i : i + 250]])
+            for part in itertools.batched(out, 250):
+                node.batch("eth_sendRawTransaction", [[raw] for raw, _ in part], *KNOWN)
+                flying += (job for _, job in part)
             budget -= len(out)
-            room = min(WINDOW - (nonce - node.nonce(address, nonce_key=nonce_key)), per_block - len(signed))
+            room = min(WINDOW - (nonce - landed()), per_block - len(signed))
             if pace:
                 room = min(room, int(pace(time.time())) - sent)
             chunk = list(itertools.islice(txs, max(room, 0)))
@@ -340,20 +377,24 @@ def send(node: Node, key: str, calls, per_block: int, label: str, pace=None, non
                     [[{**call, "data": "0x" + data.hex(), "nonce": hex(nonce + i)}] for i, [data] in enumerate(chunk)],
                 )
                 gases = [min(TX_GAS_CAP, int(e, 16) * 11 // 10) for e in estimates]
-            signed += pool.map(_sign, [(nonce + i, tx, g) for i, (tx, g) in enumerate(zip(chunk, gases))], chunksize=25)
+            jobs = [(nonce + i, tx, g) for i, (tx, g) in enumerate(zip(chunk, gases))]
+            signed += zip(pool.map(_sign, [(*job, fee) for job in jobs], chunksize=25), jobs)
             rows = sum(map(len, chunk))
             nonce, sent = nonce + len(chunk), sent + rows
             if sent // 10_000 != (sent - rows) // 10_000:
-                print(f"{label}: {sent} sent, block {block}, {sent / (time.time() - start):.0f}/s", flush=True)
+                print(
+                    f"{label}: {sent} sent, block {block}, {sent / (time.time() - start):.0f}/s, {held} blocks held",
+                    flush=True,
+                )
             if chunk:
                 continue
             if room > 0 and not signed:
                 break
             time.sleep(0.2 if pace else 0.01)  # nothing to sign yet, or what is signed waits for the next block
-    while node.nonce(address, nonce_key=nonce_key) < nonce:
-        time.sleep(0.2)
+        while landed() < nonce:  # in the pool's block: a resend signs there
+            time.sleep(0.2)
     node.check(address, checked, int(node.rpc("eth_blockNumber"), 16))
-    print(f"{label}: {sent} confirmed in {time.time() - start:.0f}s", flush=True)
+    print(f"{label}: {sent} confirmed in {time.time() - start:.0f}s, {held} blocks held for the base fee", flush=True)
 
 
 def differ(ours: list, theirs: list, fields: tuple[str, ...]) -> tuple[Counter, int]:
@@ -406,23 +447,37 @@ def verify(node: Node, old: list[Registry], chosen: list[Registry], seeded: dict
     report(f"records of {len(chosen)} registries", ours, theirs, total)
 
     # The old chain lists a checksum's registries by id; the contract in the order their first versions landed.
-    shared, unordered = [(c, ids) for c, ids in held.items() if len(ids) > 1], 0
+    shared, missing, unordered = [(c, ids) for c, ids in held.items() if len(ids) > 1], 0, 0
     for i in range(0, len(shared), 100):
         chunk = shared[i : i + 100]
         fns = [ANCHORING.fns.records(0, c, 0, 0, Page(limit=50)) for c, _ in chunk]
         for (_, ids), fn, out in zip(chunk, fns, node.calls([fn.data for fn in fns])):
-            unordered += [r[9] for r in fn.decode(out)[0] if r[9] in ids] != ids
-    print(f"checksums several of them hold: {len(shared)}, listed out of id order: {unordered}", flush=True)
-    return bad + unordered
+            here = [r[9] for r in fn.decode(out)[0] if r[9] in ids]
+            if len(here) < len(ids):  # a registry's copy has not landed yet
+                missing += 1
+            elif here != ids:
+                unordered += 1
+    print(
+        f"checksums several of them hold: {len(shared)}, missing here: {missing}, listed out of id order: {unordered}",
+        flush=True,
+    )
+    return bad + missing + unordered
 
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["registries", "ids", "grant", "records", "revoke", "verify"])
+    ap.add_argument("cmd", choices=["registries", "ids", "grant", "records", "revoke", "handover", "verify"])
     ap.add_argument("registries", nargs="*", help="ids or names, for all but registries and ids; none means all")
     ap.add_argument("--rpc", default=os.getenv("TEMPO_RPC", "http://127.0.0.1:8545"))
-    ap.add_argument("--per-block", type=int, default=os.getenv("REPLAY_PER_BLOCK", WINDOW))
+    ap.add_argument(
+        "--per-block",
+        type=int,
+        default=os.getenv("REPLAY_PER_BLOCK", 2),
+        help="transactions a block, also after a stop, and none while the base fee is a quarter over its floor; "
+        "2 records a block stay under TIP-1067's 10M gas target",
+    )
     ap.add_argument("--ramp", help="for records: DATE:PER_DAY,... in UTC, the writers' rate together")
+    ap.add_argument("--owner", help="for handover: the address that takes each registry's admin role from the key")
     args = ap.parse_args()
 
     node = Node(args.rpc)
@@ -474,27 +529,46 @@ def main() -> None:
     rows = {r.id: seeded[r.id]["records"] for r in chosen}
     shares = dict(zip(writers, split(chosen, rows, len(writers)))) if writers else {}
 
-    def editing(pairs: list[tuple[int, str]]) -> list[bool]:
-        """Whether each writer holds the editor role on each registry."""
-        roles = [ANCHORING.fns.hasRole(keccak(f"registry:{rid}:editor".encode()), w).data for rid, w in pairs]
-        return [any(held) for held in node.calls(roles)]
+    def holding(pairs: list[tuple[int, str]], *roles: str) -> list[bool]:
+        """Whether each address holds any of `roles` on its registry."""
+        held = [False] * len(pairs)
+        for role in roles:
+            calls = [ANCHORING.fns.hasRole(keccak(f"registry:{rid}:{role}".encode()), who).data for rid, who in pairs]
+            held = [h or any(out) for h, out in zip(held, node.calls(calls))]
+        return held
 
-    if args.cmd in ("grant", "revoke"):  # skips a role already as asked, so a rerun sends what is left
-        pairs = [(r.id, w) for w, share in shares.items() for r in share]
-        todo = [pair for pair, held in zip(pairs, editing(pairs)) if held == (args.cmd == "revoke")]
-        print(f"{len(todo)} of {len(pairs)} roles to {args.cmd}", flush=True)
-        fn = ANCHORING.fns.grantRole if args.cmd == "grant" else ANCHORING.fns.revokeRole
-        send(node, key, ((fn(rid, "", w, "editor").data, TX_GAS_CAP) for rid, w in todo), args.per_block, args.cmd)
+    def send_roles(cmd: str, role: str, pairs: list[tuple[int, str]]) -> None:
+        """Grants or revokes `role` for each address on its registry. Pairs already done are skipped, so a rerun
+        sends what is left."""
+        held = holding(pairs, role)
+        if cmd == "grant":
+            fn, todo = ANCHORING.fns.grantRole, [p for p, h in zip(pairs, held) if not h]
+        else:
+            fn, todo = ANCHORING.fns.revokeRole, [p for p, h in zip(pairs, held) if h]
+        print(f"{len(todo)} of {len(pairs)} roles to {cmd}", flush=True)
+        send(node, key, ((fn(rid, "", who, role).data, TX_GAS_CAP) for rid, who in todo), args.per_block, cmd)
+
+    if args.cmd in ("grant", "revoke"):
+        send_roles(args.cmd, "editor", [(r.id, w) for w, share in shares.items() for r in share])
+        return
+    if args.cmd == "handover":
+        if not args.owner or args.owner.lower() == address.lower():
+            halt("handover needs --owner, an address other than the key's")
+        # Grant first: the contract refuses to revoke a registry's last admin.
+        send_roles("grant", "admin", [(r.id, args.owner) for r in chosen])
+        send_roles("revoke", "admin", [(r.id, address) for r in chosen])
         return
 
     if writers:
         if (chosen := shares.get(address.lower())) is None:
             halt(f"{address} is not one of REPLAY_WRITERS")
-        if not all(editing([(r.id, address) for r in chosen])):  # else every write would fail on chain
+        if not all(holding([(r.id, address) for r in chosen], "editor")):  # else every write would fail on chain
             halt(f"{address} lacks the editor role on part of its share: grant first")
     elif chosen != old[: len(chosen)]:
         # So nonce n is the n-th row whatever a run names, and a checksum several registries hold lands in id order.
         halt("records go in id order: name the first registries to stop early, or none")
+    elif not all(holding([(r.id, address) for r in chosen], "admin", "editor")):
+        halt(f"{address} lacks the admin or editor role on part of the registries: the wrong key?")
     mine = sum(rows[r.id] for r in chosen)
     # The nonce and every count are read at one block, so a second run signs the same record for the same nonce.
     # Where a transaction is one record they must agree, the one wallet's over every court registry and a writer's

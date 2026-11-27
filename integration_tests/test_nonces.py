@@ -1,10 +1,20 @@
 """Tempo 2D nonces: parallel keys, sequencing, replay protection, and the Nonce precompile."""
 
+import asyncio
+
 import pytest
 from tempo import Signer, serialize, sign_transaction
 
 from .abi import NONCE
-from .utils import build_tempo_tx, get_nonce, new_account, send_tempo_tx, suggested_max_fee, transfer_call
+from .utils import (
+    build_tempo_tx,
+    get_nonce,
+    new_account,
+    rpc_result,
+    send_tempo_tx,
+    suggested_max_fee,
+    transfer_call,
+)
 
 pytestmark = pytest.mark.tempo
 
@@ -39,6 +49,27 @@ async def test_replayed_nonce_is_rejected(w3, chain_id, funded_account):
     replay = sign_transaction(await _transfer_tx(w3, chain_id, nonce=0, nonce_key=11), Signer(pk))
     with pytest.raises(Exception):
         await w3.eth.send_raw_transaction(serialize(replay))
+
+
+@pytest.mark.parametrize("nonce_key", [0, 13], ids=["protocol", "lane"])
+async def test_a_nonce_is_refused_while_its_block_lands(request, w3, chain_id, funded_account, nonce_key):
+    """Validated just before the block that spends its nonce, a second transaction used to enter the pool after
+    that block had left it, and stay (tempo #9266): about once in 17 blocks on a lane, in 45 on the protocol nonce."""
+    if request.config.getoption("--tempo-rpc"):
+        pytest.skip("resends a transaction as fast as the node answers")
+    signer = Signer(funded_account.key.hex())
+    for nonce in range(100):
+        # Two transfers at one tip, so the second cannot replace the first while both are pooled.
+        first, second = [
+            serialize(sign_transaction(await _transfer_tx(w3, chain_id, nonce=nonce, nonce_key=nonce_key), signer))
+            for _ in range(2)
+        ]
+        tx_hash = await rpc_result(w3, "eth_sendRawTransaction", [first])
+        async with asyncio.timeout(60):
+            while await rpc_result(w3, "eth_getTransactionReceipt", [tx_hash]) is None:
+                # Sixteen at once, so the node is validating one whenever the block lands.
+                resends = (w3.provider.make_request("eth_sendRawTransaction", [second]) for _ in range(16))
+                assert all("error" in r for r in await asyncio.gather(*resends)), f"nonce {nonce} admitted twice"
 
 
 async def test_nonce_precompile_tracks_increments(w3, chain_id, funded_account):
