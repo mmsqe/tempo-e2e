@@ -41,7 +41,10 @@ jobs:
           submodules: recursive
           container_repository: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           build_context: "."
-          build_args: ${{ env.BUILD_ARGS }}
+          # The commit the image is tagged with, which replay prints at start.
+          build_args: |
+            VCS_REF=${{ github.sha }}
+            ${{ env.BUILD_ARGS }}
           registry: ${{ env.REGISTRY }}
           registry_username: ${{ github.actor }}
           registry_password: ${{ secrets.GITHUB_TOKEN }}

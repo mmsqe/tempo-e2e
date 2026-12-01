@@ -101,7 +101,8 @@ git submodule update --init contracts
 docker build --build-arg VCS_REF="$(git rev-parse HEAD)" -t nvnm-replay:"$(git rev-parse --short HEAD)" .
 ```
 
-CI pushes it as `ghcr.io/nvnm-chain/nvnm-next-e2e`, tagged with the commit's short SHA.
+CI pushes it as `ghcr.io/nvnm-chain/nvnm-next-e2e`, tagged with the commit's short SHA. Replay prints the
+full one (`VCS_REF`, or a checkout's HEAD) when it starts.
 
 The arguments are those of `python -m integration_tests.replay`. The default is `--help`.
 
@@ -131,6 +132,9 @@ docker run --rm \
 `REPLAY_REGISTRIES` is not read by replay: `systemd/replay@.service` expands it into
 positional arguments. In a container, pass registries as arguments after the command, for example
 `records us-ca1 --ramp 2026-11-24:25000` (Kubernetes: `args: ["records", "us-ca1", "--ramp", "$(REPLAY_RAMP)"]`).
+
+`python -m integration_tests.replay_predict` predicts a records run from the same ramp, without a node.
+`replay check` watches that run until it ends and can post to Telegram; `--help` says what.
 
 The image writes nothing to its filesystem except through Python's `multiprocessing` (`/dev/shm`,
 `/tmp`). With `readOnlyRootFilesystem: true`, mount an `emptyDir` at `/tmp`. `os.cpu_count()` sees the

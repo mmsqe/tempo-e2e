@@ -75,10 +75,12 @@ RUN /app/.venv/bin/python -m compileall -q /app/integration_tests \
  && test -s /app/contracts/layout/deployment.json
 
 # PYTHONPATH=/app: `python -m integration_tests.replay` resolves the package from any workingDir.
+# VCS_REF: replay prints it at start, so a pod's log names the commit it runs.
 ENV PATH=/app/.venv/bin:${PATH} \
     PYTHONPATH=/app \
     PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1
+    PYTHONDONTWRITEBYTECODE=1 \
+    VCS_REF=${VCS_REF}
 
 USER 10001:10001
 

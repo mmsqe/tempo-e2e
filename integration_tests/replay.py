@@ -9,6 +9,7 @@ and checksum lookups come out as the old chain has them. A rerun resumes.
     .venv/bin/python -m integration_tests.replay revoke [REGISTRY...]
     .venv/bin/python -m integration_tests.replay handover [REGISTRY...] --owner ADDRESS
     .venv/bin/python -m integration_tests.replay verify [REGISTRY...]
+    .venv/bin/python -m integration_tests.replay check --ramp DATE:PER_DAY,...
 
 A REGISTRY is a court registry's id here or its name; none means every one. REPLAY_KEY signs, or the key in the
 file REPLAY_KEY_FILE names, and the REGISTRYs of its `records` must be the first ones. Given
@@ -18,20 +19,30 @@ Rows come from NVNMCHAIN_EXPORT_DIR, and a court registry the old chain at NVNMC
 stops the run. Records go under one 2D nonce key, each of whose nonces lands once and in order, so a second run
 at the same time cannot write one twice. A stop that needs a person exits 3; any other failure is safe to rerun,
 and a service may restart it.
+
+`check` watches the `records` run of the wallet REPLAY_ADDRESS, REPLAY_ROWS rows in all, every 5 minutes until
+it is done, and reports one that has stopped, trails its ramp, runs low on nUSD or had a record fail while it
+watched. Given TELEGRAM_BOT_TOKEN, it posts those to the chat TELEGRAM_CHAT_ID, with the run's status hourly
+without a sound and its end. For one of REPLAY_WRITERS, REPLAY_ROWS is that writer's rows and REPLAY_ALL_ROWS
+every writer's, so it is held to its share of the ramp. It counts the wallet's record transactions, so a lane that
+packs records stops it.
 """
 
 import argparse
 import csv
 import gzip
+import http.client
 import itertools
 import json
 import multiprocessing
 import os
+import subprocess
 import sys
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from bisect import bisect_right
 from collections import Counter, deque
 from datetime import UTC, datetime
 from pathlib import Path
@@ -39,6 +50,7 @@ from typing import NoReturn
 
 from eth_abi import decode, encode
 from eth_account import Account
+from eth_contract.erc20 import ERC20
 from eth_utils import keccak
 from tempo import Builder, Signer, serialize, sign_transaction
 from tempo.constants import FEE_MANAGER_ADDRESS, NONCE_ADDRESS, PATH_USD
@@ -54,6 +66,7 @@ BASE_FEE_CAP = 12_000_000_000  # TIP-1067's ceiling; a fee under it stalls once 
 BASE_FEE_FLOOR = BASE_FEE_CAP // 20  # TIP-1067's floor
 FEE_GATE = BASE_FEE_FLOOR * 5 // 4  # the base fee over which a normal lane's blocks get no transactions
 TX_GAS_CAP = 30_000_000
+GAS_PER_RECORD = 4_470_000  # the corpus' mean: 0.00268 nUSD a record at the floor, measured on a normal lane
 WINDOW = 512  # unconfirmed transactions kept in the pool, which holds 1,024 of one nonce key by default
 RESEND = 10  # seconds between resends of the oldest sent transaction while it has not landed
 STALL = 60  # seconds it may go unlanded before the run exits
@@ -62,6 +75,12 @@ NONCE_KEY = int.from_bytes(b"replay")  # the 2D nonce key records go under
 WORKERS = max(1, (os.cpu_count() or 4) - 4)  # signers or verifiers, leaving cores to a node on the same machine
 PAGE = 200
 REPLAYED = {"timestamp", "created_at", "creator"}  # what the replay sets itself
+QUIET = 180  # seconds a check allows without a block, or a record while rows are due: about a stall's restart
+EVERY = 300  # seconds between checks
+LOG_SPAN = 1000  # blocks a check's log query covers: 20 records a block stay under a node's 20,000 logs a reply
+SUMMARY = 3600  # seconds between status lines
+BEHIND = 3600  # seconds of its ramp a run may trail: heavy registries alone trail it by minutes
+RUNWAY = 7 * 86400  # seconds of the ramp ahead that the wallet's nUSD must pay for
 HALT = 3
 OFFSET = FIRST_SEEDED_ID - 1  # the old chain's registries before the court ones, which do not carry over
 
@@ -155,6 +174,14 @@ class Node:
             return int(self.rpc("eth_getTransactionCount", address, block), 16)
         data = "0x" + NONCE.fns.getNonce(address, nonce_key).data.hex()
         return int(self.rpc("eth_call", {"to": NONCE_ADDRESS, "data": data}, block), 16)
+
+    def balance(self, address: str, block: str) -> int:
+        """`address`'s nUSD at `block`, in millionths."""
+        data = "0x" + ERC20.fns.balanceOf(address).data.hex()
+        return int(self.rpc("eth_call", {"to": PATH_USD, "data": data}, block), 16)
+
+    def timestamp(self, n: int) -> int:
+        return int(self.rpc("eth_getBlockByNumber", hex(n), False)["timestamp"], 16)
 
     def lifted(self) -> bool:
         """Whether the general lane is far wider than one transaction, as a rehearsal's is."""
@@ -286,12 +313,15 @@ def schedule(spec: str, share: float, done: int):
     the first point of `DATE:PER_DAY,...` in UTC, linear between the points and held after the last, so a stop is
     made up. A service's unset variable arrives as an empty spec, which stops rather than send unpaced."""
     try:
-        points = sorted(
-            (datetime.fromisoformat(when).replace(tzinfo=UTC).timestamp(), float(per_day) * share / 86400)
+        parsed = [
+            (datetime.fromisoformat(when), float(per_day))
             for when, per_day in (point.rsplit(":", 1) for point in spec.split(","))
-        )
+        ]
     except ValueError:
         halt(f"--ramp {spec!r} is not DATE:PER_DAY,...")
+    if any(when.utcoffset() for when, _ in parsed):  # read as UTC, it would start the ramp hours off
+        halt(f"--ramp {spec!r} has a UTC offset: write its times in UTC")
+    points = sorted((when.replace(tzinfo=UTC).timestamp(), per_day * share / 86400) for when, per_day in parsed)
 
     def due(now: float) -> float:
         total = max(0.0, now - points[-1][0]) * points[-1][1] - done
@@ -464,10 +494,76 @@ def verify(node: Node, old: list[Registry], chosen: list[Registry], seeded: dict
     return bad + missing + unordered
 
 
+def check(
+    node: Node, address: str, ramp: str, rows: int, share: float, seen: tuple[int, int, int] | None
+) -> tuple[tuple[int, int, int], int, str, list[str]]:
+    """The next check's `seen`, then the rows written by the records run of `address`, `rows` rows on `share` of
+    `ramp`, its status and what is wrong with it, read from the chain alone. `seen` is a check's head, the nonce
+    there and how far the nonces have run ahead of the records; the first check takes None."""
+    if node.lifted():  # packed there, the records outnumber the transactions the nonce counts
+        halt("check counts a record a transaction, which a lifted lane packs")
+    now, head = time.time(), int(node.rpc("eth_blockNumber"), 16)
+    quiet = max(bisect_right(range(head + 1), now - QUIET, key=node.timestamp) - 1, 0)  # the last block QUIET old
+    written, earlier = node.nonce(address, hex(head), NONCE_KEY), node.nonce(address, hex(quiet), NONCE_KEY)
+    # A failed record takes its nonce too, so the nonces since `seen`, or since QUIET ago, are held against the
+    # wallet's AddRecord events.
+    since, base, ahead = seen or (quiet, earlier, 0)
+    topics = ["0x" + ANCHORING.events.AddRecord.topic.hex(), "0x" + address[2:].lower().rjust(64, "0")]
+    logs = {"address": ANCHORING_ADDRESS, "topics": topics}
+    spans = [(a, min(a + LOG_SPAN - 1, head)) for a in range(since + 1, head + 1, LOG_SPAN)]
+    added = node.batch("eth_getLogs", [[logs | {"fromBlock": hex(a), "toBlock": hex(b)}] for a, b in spans])
+    ahead += written - base - sum(map(len, added))
+    due = schedule(ramp, share, 0)
+    owed = int(min(due(now), rows)) - written
+    late = now - bisect_right(range(int(now)), written, key=due)  # seconds since the ramp passed what is written
+    balance = node.balance(address, hex(head)) / 1e6
+    # Priced at the recent base fee, not by how far the balance fell, which other transfers move too.
+    fees = node.rpc("eth_feeHistory", hex(1000), hex(head), [])["baseFeePerGas"]
+    each = GAS_PER_RECORD * sum(int(f, 16) for f in fees) / len(fees) / 1e18
+    need = max(0, min(due(now + RUNWAY), rows) - written) * each
+    status = f"{written:,} of {rows:,} rows, {max(owed, 0):,} due, {balance:,.2f} nUSD, {need:,.2f} needed"
+    problems = []
+    if ahead:
+        problems.append(f"record transactions outnumber records by {ahead}: one failed, and the ids after it are off")
+    if (idle := now - node.timestamp(head)) > QUIET:
+        problems.append(f"no block in {idle / 60:.0f} min")
+    if owed > 0 and written == earlier:
+        problems.append(f"no record in {QUIET // 60} min with {owed:,} rows due")
+    if owed > 0 and late > BEHIND:
+        problems.append(f"{late / 3600:.1f} h behind its ramp, {owed:,} rows")
+    if need > balance:
+        problems.append(
+            f"{balance:,.2f} nUSD, {need:,.2f} needed for the next {RUNWAY // 86400} days at {each:.5f} each"
+        )
+    return (head, written, ahead), written, status, problems
+
+
+def tell(text: str, quiet: bool = False) -> None:
+    """Prints `text`, and posts it to Telegram given TELEGRAM_BOT_TOKEN, `quiet` without a sound."""
+    print(text, flush=True)
+    if token := os.getenv("TELEGRAM_BOT_TOKEN"):
+        message = {"chat_id": os.environ["TELEGRAM_CHAT_ID"], "text": text, "disable_notification": quiet}
+        body = json.dumps(message).encode()
+        url = f"https://api.telegram.org/bot{token}/sendMessage"
+        try:
+            urllib.request.urlopen(urllib.request.Request(url, body, {"content-type": "application/json"}), timeout=30)
+        except urllib.error.HTTPError as e:  # Telegram's answer, without the URL, which holds the token
+            try:
+                why = e.read().decode(errors="replace")[:200]
+            except (OSError, http.client.HTTPException):  # an answer that stalls or is cut off
+                why = e.reason
+            print(f"telegram refused it: {e.code} {why}", file=sys.stderr, flush=True)
+        # Also a reply that stalls, is cut off or is not HTTP, which urllib raises as it is.
+        except (OSError, http.client.HTTPException) as e:
+            print(f"telegram unreachable: {e}", file=sys.stderr, flush=True)
+    else:
+        print("not posted: TELEGRAM_BOT_TOKEN is not in the environment", file=sys.stderr, flush=True)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=["registries", "ids", "grant", "records", "revoke", "handover", "verify"])
-    ap.add_argument("registries", nargs="*", help="ids or names, for all but registries and ids; none means all")
+    ap.add_argument("cmd", choices=["registries", "ids", "grant", "records", "revoke", "handover", "verify", "check"])
+    ap.add_argument("registries", nargs="*", help="ids or names, for all but registries, ids and check; none means all")
     ap.add_argument("--rpc", default=os.getenv("TEMPO_RPC", "http://127.0.0.1:8545"))
     ap.add_argument(
         "--per-block",
@@ -476,9 +572,16 @@ def main() -> None:
         help="transactions a block, also after a stop, and none while the base fee is a quarter over its floor; "
         "2 records a block stay under TIP-1067's 10M gas target",
     )
-    ap.add_argument("--ramp", help="for records: DATE:PER_DAY,... in UTC, the writers' rate together")
+    ap.add_argument("--ramp", help="for records and check: DATE:PER_DAY,... in UTC, the writers' rate together")
     ap.add_argument("--owner", help="for handover: the address that takes each registry's admin role from the key")
     args = ap.parse_args()
+    try:  # an image sets VCS_REF; a checkout, as systemd runs, has its HEAD
+        ref = os.getenv("VCS_REF") or subprocess.check_output(
+            ["git", "-C", Path(__file__).parent, "rev-parse", "HEAD"], text=True, stderr=subprocess.DEVNULL
+        )
+    except (OSError, subprocess.CalledProcessError):
+        ref = "unknown"
+    print(f"replay {args.cmd} at commit {ref.strip()}", file=sys.stderr, flush=True)
 
     node = Node(args.rpc)
     if args.cmd == "ids":
@@ -486,6 +589,28 @@ def main() -> None:
         out.writerow(["id", "name"])
         out.writerows(r[:2] for r in node.registries())
         return
+    if args.cmd == "check":
+        try:
+            address, rows = os.environ["REPLAY_ADDRESS"], int(os.environ["REPLAY_ROWS"])
+            share = rows / int(os.getenv("REPLAY_ALL_ROWS", rows))  # as `records` gives a writer the ramp
+        except (KeyError, ValueError, ZeroDivisionError):
+            halt("check needs REPLAY_ADDRESS, REPLAY_ROWS and, for one of several writers, REPLAY_ALL_ROWS")
+        posted, seen = 0.0, None  # when a status line last went out, and the last check's `seen`
+        while True:
+            try:
+                seen, written, status, problems = check(node, address, args.ramp or "", rows, share, seen)
+            except Exception as e:  # a check that cannot run is news too
+                written, status, problems = 0, "unknown", [f"check failed: {e}"]
+            print(f"{datetime.now(UTC):%H:%M:%S} check: {status}", flush=True)
+            if problems:
+                tell("\n".join(f"replay: {p}" for p in problems))
+            elif written >= rows:
+                tell(f"replay: done, {status}")
+                return
+            elif time.time() - posted >= SUMMARY:
+                tell(f"replay: {status}", quiet=True)
+                posted = time.time()
+            time.sleep(EVERY)
     names = json.loads((EXPORT / "registries.json").read_text())
     court = old_registries()[OFFSET : OFFSET + len(names)]
     assert [r.name for r in court] == [r["name"] for r in names], "the export's registries are not one run of ids"
