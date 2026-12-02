@@ -65,6 +65,7 @@ FEE = Contract.from_abi(
         "function collectedFees(address validator, address token) view returns (uint256)",
         "function distributeFees(address validator, address token)",
         "function claimFeeShares(address token)",
+        "event FeesDistributed(address indexed validator, address indexed token, uint256 amount)",
     ],
     to=FEE_MANAGER_ADDRESS,
 )
@@ -210,6 +211,7 @@ VALIDATOR_CONFIG_V2 = Contract.from_abi(
         " address feeRecipient, bytes signature) returns (uint64)",
         "function deactivateValidator(uint64 idx)",
         "function rotateValidator(uint64 idx, bytes32 publicKey, string ingress, string egress, bytes signature)",
+        "function setFeeRecipient(uint64 idx, address feeRecipient)",
         f"function validatorByAddress(address validatorAddress) view returns ({_VALIDATOR_TUPLE})",
         f"function validatorByPublicKey(bytes32 publicKey) view returns ({_VALIDATOR_TUPLE})",
         "function transferOwnership(address newOwner)",

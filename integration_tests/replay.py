@@ -18,14 +18,15 @@ balanced by rows, `records` under a writer's key writes only its share, and `rev
 Rows come from NVNMCHAIN_EXPORT_DIR, and a court registry the old chain at NVNMCHAIN_API has written to since
 stops the run. Records go under one 2D nonce key, each of whose nonces lands once and in order, so a second run
 at the same time cannot write one twice. A stop that needs a person exits 3; any other failure is safe to rerun,
-and a service may restart it.
+and a service may restart it. A key that validators name their fee recipient has its fees paid back to it as it
+sends.
 
 `check` watches the `records` run of the wallet REPLAY_ADDRESS, REPLAY_ROWS rows in all, every 5 minutes until
-it is done, and reports one that has stopped, trails its ramp, runs low on nUSD or had a record fail while it
-watched. Given TELEGRAM_BOT_TOKEN, it posts those to the chat TELEGRAM_CHAT_ID, with the run's status hourly
-without a sound and its end. For one of REPLAY_WRITERS, REPLAY_ROWS is that writer's rows and REPLAY_ALL_ROWS
-every writer's, so it is held to its share of the ramp. It counts the wallet's record transactions, so a lane that
-packs records stops it.
+it is done, and reports one that has stopped, trails its ramp, runs low on nUSD, is due a payout of the fees held
+for it, or had a record fail while it watched, and each payout made. Given TELEGRAM_BOT_TOKEN, it posts those
+to the chat TELEGRAM_CHAT_ID, payouts and an hourly status without a sound, and the run's end. For one of
+REPLAY_WRITERS, REPLAY_ROWS is that writer's rows and REPLAY_ALL_ROWS every writer's, so it is held to its share of
+the ramp. It counts the wallet's record transactions, so a lane that packs records stops it.
 """
 
 import argparse
@@ -53,10 +54,10 @@ from eth_account import Account
 from eth_contract.erc20 import ERC20
 from eth_utils import keccak
 from tempo import Builder, Signer, serialize, sign_transaction
-from tempo.constants import FEE_MANAGER_ADDRESS, NONCE_ADDRESS, PATH_USD
+from tempo.constants import FEE_MANAGER_ADDRESS, NONCE_ADDRESS, PATH_USD, VALIDATOR_CONFIG_V2_ADDRESS
 from web3 import HTTPProvider
 
-from .abi import ANCHORING, ANCHORING_ADDRESS, FEE, NONCE
+from .abi import ANCHORING, ANCHORING_ADDRESS, FEE, NONCE, VALIDATOR_CONFIG_V2
 from .anchoring import Page, Record, Registry, bech32
 from .tempo_vs_export import ADMIN, CHUNK, EXPORT, FIRST_SEEDED_ID, RECORD, VERSIONS, reader_code
 
@@ -72,6 +73,7 @@ RESEND = 10  # seconds between resends of the oldest sent transaction while it h
 STALL = 60  # seconds it may go unlanded before the run exits
 KNOWN = ("already known", "replacement transaction underpriced")  # a send the node already holds, as after a restart
 NONCE_KEY = int.from_bytes(b"replay")  # the 2D nonce key records go under
+PAYOUT_KEY = int.from_bytes(b"payout")  # the one a key's payouts to itself go under, apart from all it sends
 WORKERS = max(1, (os.cpu_count() or 4) - 4)  # signers or verifiers, leaving cores to a node on the same machine
 PAGE = 200
 REPLAYED = {"timestamp", "created_at", "creator"}  # what the replay sets itself
@@ -81,6 +83,7 @@ LOG_SPAN = 1000  # blocks a check's log query covers: 20 records a block stay un
 SUMMARY = 3600  # seconds between status lines
 BEHIND = 3600  # seconds of its ramp a run may trail: heavy registries alone trail it by minutes
 RUNWAY = 7 * 86400  # seconds of the ramp ahead that the wallet's nUSD must pay for
+PAYOUT = 86400  # seconds of them it pays for in full even if every fee comes back, which a payout does later
 HALT = 3
 OFFSET = FIRST_SEEDED_ID - 1  # the old chain's registries before the court ones, which do not carry over
 
@@ -189,12 +192,13 @@ class Node:
         return int(limit, 16) >= 100 * TX_GAS_CAP
 
     def check(self, address: str, after: int, until: int) -> int:
-        """Stops on any of `address`'s transactions that failed in blocks after..until, and returns `until`: a
-        failed one still took its nonce, so every record sent after it took the wrong id."""
-        address = address.lower()
+        """Stops on any of `address`'s transactions to the contract that failed in blocks after..until, and returns
+        `until`: a failed one still took its nonce, so every record sent after it took the wrong id."""
+        address, contract = address.lower(), ANCHORING_ADDRESS.lower()
         for receipts in self.batch("eth_getBlockReceipts", [[hex(n)] for n in range(after + 1, until + 1)]):
             for r in receipts:
-                if r["status"] != "0x1" and r["from"].lower() == address:
+                # A receipt's `to` is the first call's.
+                if r["status"] != "0x1" and r["from"].lower() == address and r["to"] == contract:
                     halt(f"{r['transactionHash']} failed: rebuild the chain, the ids after it are off")
         return until
 
@@ -286,15 +290,38 @@ def _signer(key: str, chain_id: int, token: str, nonce_key: int) -> None:
     SIGNER = Signer(key), chain_id, token, nonce_key
 
 
-def _sign(job: tuple[int, list[bytes], int, int]) -> str:
-    """A tempo transaction calling the contract once for each calldata, signed in a pool worker."""
-    nonce, datas, gas, fee = job
-    signer, chain_id, token, nonce_key = SIGNER
+def _tx(signer, chain_id: int, token: str, nonce_key: int, nonce: int, to: str, datas, gas: int, fee: int) -> str:
+    """A signed tempo transaction calling `to` once for each calldata."""
     tx = Builder().chain_id(chain_id).gas_limit(gas).max_fee_per_gas(fee).max_priority_fee_per_gas(0)
     tx = tx.nonce(nonce).nonce_key(nonce_key).fee_token(token)
     for data in datas:
-        tx.add_call(to=ANCHORING_ADDRESS, value=0, data=data)
+        tx.add_call(to=to, value=0, data=data)
     return serialize(sign_transaction(tx.build(), signer))
+
+
+def _sign(job: tuple[int, list[bytes], int, int]) -> str:
+    """A transaction calling the contract, signed in a pool worker."""
+    nonce, datas, gas, fee = job
+    return _tx(*SIGNER, nonce, ANCHORING_ADDRESS, datas, gas, fee)
+
+
+def recycle(node: Node, key: str, chain_id: int, token: str, fee: int) -> str | None:
+    """Has the fee manager pay the key's wallet the fees held for it, once they pass half of what it has, and gives
+    the transaction's hash. While a fork holds them the call fails, and nothing is sent."""
+    address = Account.from_key(key).address
+    pay, kept = (fn(address, PATH_USD).data for fn in (FEE.fns.distributeFees, FEE.fns.collectedFees))
+    held = int(node.rpc("eth_call", {"to": FEE_MANAGER_ADDRESS, "data": "0x" + kept.hex()}, "latest"), 16)
+    if 2 * held <= node.balance(address, "latest"):
+        return None
+    nonce = node.nonce(address, nonce_key=PAYOUT_KEY)
+    call = {"from": address, "to": FEE_MANAGER_ADDRESS, "data": "0x" + pay.hex(), "nonceKey": hex(PAYOUT_KEY)}
+    estimate = node.provider.make_request("eth_estimateGas", [call | {"nonce": hex(nonce)}])
+    if "error" in estimate:
+        return None
+    gas = int(estimate["result"], 16) * 11 // 10
+    raw = _tx(Signer(key), chain_id, token, PAYOUT_KEY, nonce, FEE_MANAGER_ADDRESS, [pay], gas, fee)
+    # Refused, say for want of its fee, it is left to the next look.
+    return node.provider.make_request("eth_sendRawTransaction", [raw]).get("result")
 
 
 def split(registries: list[Registry], rows: dict[int, int], k: int) -> list[list[Registry]]:
@@ -340,7 +367,8 @@ def send(node: Node, key: str, calls, per_block: int, label: str, pace=None, non
     each call's estimate to fit several a block. `pace(now)`, the records this run may have sent by `now`, holds the
     calls to it. On a normal lane a block whose base fee is over FEE_GATE gets none: the replay waits out a busy
     chain, and what the pace owes goes out once the fee falls. The transactions take `nonce_key`'s nonces from
-    `nonce` on: by default the protocol's, from its next free one."""
+    `nonce` on: by default the protocol's, from its next free one. Every EVERY seconds the key's wallet has what
+    `recycle` finds held for it paid out."""
     address = Account.from_key(key).address
     chain_id = int(node.rpc("eth_chainId"), 16)
     fee = max(2 * int(node.rpc("eth_gasPrice"), 16), BASE_FEE_CAP)
@@ -354,7 +382,7 @@ def send(node: Node, key: str, calls, per_block: int, label: str, pace=None, non
     call = {"from": address, "to": ANCHORING_ADDRESS, "nonceKey": hex(nonce_key)}
     nonce = node.nonce(address, "pending") if nonce is None else nonce
     checked = int(node.rpc("eth_blockNumber"), 16)
-    last_block, budget, sent, start, signed, held = None, 0, 0, time.time(), [], 0
+    last_block, budget, sent, start, signed, held, recycled = None, 0, 0, time.time(), [], 0, 0.0
     flying, seen, since, tries, dearer = deque(), nonce, time.time(), 0, fee  # jobs sent and not landed, oldest first
 
     def landed() -> int:
@@ -383,6 +411,9 @@ def send(node: Node, key: str, calls, per_block: int, label: str, pace=None, non
             if block != last_block:
                 last_block, budget = block, per_block
                 checked = node.check(address, checked, block)
+                if time.time() - recycled >= EVERY:
+                    recycled = time.time()
+                    recycle(node, key, chain_id, token, fee)
                 if not lifted:  # a rehearsal's wide lane pays the cap by design
                     base_fee = int(node.rpc("eth_getBlockByNumber", hex(block), False)["baseFeePerGas"], 16)
                     if FEE_GATE < base_fee <= BASE_FEE_CAP:  # a fixed pre-T7 fee, over the cap, never falls
@@ -496,32 +527,60 @@ def verify(node: Node, old: list[Registry], chosen: list[Registry], seeded: dict
 
 def check(
     node: Node, address: str, ramp: str, rows: int, share: float, seen: tuple[int, int, int] | None
-) -> tuple[tuple[int, int, int], int, str, list[str]]:
+) -> tuple[tuple[int, int, int], int, list[str], str, list[str]]:
     """The next check's `seen`, then the rows written by the records run of `address`, `rows` rows on `share` of
-    `ramp`, its status and what is wrong with it, read from the chain alone. `seen` is a check's head, the nonce
-    there and how far the nonces have run ahead of the records; the first check takes None."""
+    `ramp`, the payouts of held fees to it since `seen`, its status and what is wrong with it, read from the chain
+    alone. `seen` is a check's head, the nonce there and how far the nonces have run ahead of the records; the first
+    check takes None."""
     if node.lifted():  # packed there, the records outnumber the transactions the nonce counts
         halt("check counts a record a transaction, which a lifted lane packs")
     now, head = time.time(), int(node.rpc("eth_blockNumber"), 16)
     quiet = max(bisect_right(range(head + 1), now - QUIET, key=node.timestamp) - 1, 0)  # the last block QUIET old
     written, earlier = node.nonce(address, hex(head), NONCE_KEY), node.nonce(address, hex(quiet), NONCE_KEY)
     # A failed record takes its nonce too, so the nonces since `seen`, or since QUIET ago, are held against the
-    # wallet's AddRecord events.
+    # wallet's AddRecord events. Payouts to it in those blocks are news, whoever sent them.
     since, base, ahead = seen or (quiet, earlier, 0)
-    topics = ["0x" + ANCHORING.events.AddRecord.topic.hex(), "0x" + address[2:].lower().rjust(64, "0")]
-    logs = {"address": ANCHORING_ADDRESS, "topics": topics}
+    wallet, token = ("0x" + a[2:].lower().rjust(64, "0") for a in (address, PATH_USD))
+    logs = (
+        {"address": ANCHORING_ADDRESS, "topics": ["0x" + ANCHORING.events.AddRecord.topic.hex(), wallet]},
+        {"address": FEE_MANAGER_ADDRESS, "topics": ["0x" + FEE.events.FeesDistributed.topic.hex(), wallet, token]},
+    )
     spans = [(a, min(a + LOG_SPAN - 1, head)) for a in range(since + 1, head + 1, LOG_SPAN)]
-    added = node.batch("eth_getLogs", [[logs | {"fromBlock": hex(a), "toBlock": hex(b)}] for a, b in spans])
+    found = node.batch("eth_getLogs", [[f | {"fromBlock": hex(a), "toBlock": hex(b)}] for f in logs for a, b in spans])
+    added, payouts = found[: len(spans)], found[len(spans) :]
     ahead += written - base - sum(map(len, added))
+    paid = [
+        f"{int(log['data'], 16) / 1e6:,.2f} nUSD of held fees paid out in {log['transactionHash']}"
+        for span in payouts
+        for log in span
+    ]
     due = schedule(ramp, share, 0)
     owed = int(min(due(now), rows)) - written
     late = now - bisect_right(range(int(now)), written, key=due)  # seconds since the ramp passed what is written
     balance = node.balance(address, hex(head)) / 1e6
+    # With no NVNM fork scheduled, a fee goes whole to its block's fee recipient and anyone may have it paid out, so
+    # a wallet that validators name gets `back` of its fees, `held` until then. The schedule tells, not a payout
+    # going through: N1 splits a fee and holds it, and a fork that pays out again need not undo the split.
+    held = back = 0.0
+    forks = (node.batch("tempo_forkSchedule", [[]], "Method not found")[0] or {}).get("schedule")
+    if forks is not None and not any(fork["name"].startswith("N") for fork in forks):
+        kept = {"to": FEE_MANAGER_ADDRESS, "data": "0x" + FEE.fns.collectedFees(address, PATH_USD).data.hex()}
+        active = VALIDATOR_CONFIG_V2.fns.getActiveValidators()
+        validators = {"to": VALIDATOR_CONFIG_V2_ADDRESS, "data": "0x" + active.data.hex()}
+        kept, validators = node.batch("eth_call", [[kept, hex(head)], [validators, hex(head)]])
+        held = int(kept, 16) / 1e6
+        recipients = [v[4].lower() for v in active.decode(bytes.fromhex(validators[2:]))]
+        back = recipients.count(address.lower()) / max(len(recipients), 1)
     # Priced at the recent base fee, not by how far the balance fell, which other transfers move too.
     fees = node.rpc("eth_feeHistory", hex(1000), hex(head), [])["baseFeePerGas"]
     each = GAS_PER_RECORD * sum(int(f, 16) for f in fees) / len(fees) / 1e18
-    need = max(0, min(due(now + RUNWAY), rows) - written) * each
-    status = f"{written:,} of {rows:,} rows, {max(owed, 0):,} due, {balance:,.2f} nUSD, {need:,.2f} needed"
+    # The rows on chain by the end of each PAYOUT of the runway. By then the wallet has paid for all of them, and has
+    # `back` of what the ones before that PAYOUT cost back.
+    by = (min(due(now + t), rows) for t in range(PAYOUT, RUNWAY + 1, PAYOUT))
+    there = list(itertools.accumulate(by, max, initial=written))
+    need = each * max(b - written - back * (a - written) for a, b in itertools.pairwise(there))
+    funds = f"{balance:,.2f} nUSD" + (f" and {held:,.2f} held" if held else "")
+    status = f"{written:,} of {rows:,} rows, {max(owed, 0):,} due, {funds}, {need:,.2f} needed"
     problems = []
     if ahead:
         problems.append(f"record transactions outnumber records by {ahead}: one failed, and the ids after it are off")
@@ -531,11 +590,11 @@ def check(
         problems.append(f"no record in {QUIET // 60} min with {owed:,} rows due")
     if owed > 0 and late > BEHIND:
         problems.append(f"{late / 3600:.1f} h behind its ramp, {owed:,} rows")
-    if need > balance:
-        problems.append(
-            f"{balance:,.2f} nUSD, {need:,.2f} needed for the next {RUNWAY // 86400} days at {each:.5f} each"
-        )
-    return (head, written, ahead), written, status, problems
+    if need > balance + held:
+        problems.append(f"{funds}, {need:,.2f} needed for the next {RUNWAY // 86400} days at {each:.5f} each")
+    if held > balance:  # held fees pay for nothing
+        problems.append(f"{funds}: have the held fees paid out with distributeFees")
+    return (head, written, ahead), written, paid, status, problems
 
 
 def tell(text: str, quiet: bool = False) -> None:
@@ -598,10 +657,12 @@ def main() -> None:
         posted, seen = 0.0, None  # when a status line last went out, and the last check's `seen`
         while True:
             try:
-                seen, written, status, problems = check(node, address, args.ramp or "", rows, share, seen)
+                seen, written, paid, status, problems = check(node, address, args.ramp or "", rows, share, seen)
             except Exception as e:  # a check that cannot run is news too
-                written, status, problems = 0, "unknown", [f"check failed: {e}"]
+                written, paid, status, problems = 0, [], "unknown", [f"check failed: {e}"]
             print(f"{datetime.now(UTC):%H:%M:%S} check: {status}", flush=True)
+            for payout in paid:
+                tell(f"replay: {payout}", quiet=True)
             if problems:
                 tell("\n".join(f"replay: {p}" for p in problems))
             elif written >= rows:
