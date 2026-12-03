@@ -2,6 +2,8 @@
 
 import gzip
 import json
+import os
+import subprocess
 import sys
 
 import pytest
@@ -85,3 +87,11 @@ async def test_court_registries_follow_the_ones_made_first(node, export, monkeyp
         capsys.readouterr()
         assert run("verify", 2) == HALT
         assert capsys.readouterr().err.strip().endswith("since the export: us-ca10")
+
+
+@pytest.mark.parametrize("first_id", ["", "two"])
+def test_a_first_id_that_is_no_number_halts(first_id):
+    """With the exit code a service does not restart on."""
+    env = os.environ | {"REPLAY_FIRST_ID": first_id}
+    done = subprocess.run([sys.executable, "-m", "integration_tests.replay", "verify"], env=env, capture_output=True)
+    assert done.returncode == HALT, done.stderr

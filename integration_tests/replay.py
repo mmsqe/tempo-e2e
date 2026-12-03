@@ -87,7 +87,10 @@ RUNWAY = 7 * 86400  # seconds of the ramp ahead that the wallet's nUSD must pay 
 PAYOUT = 86400  # seconds of them it pays for in full even if every fee comes back, which a payout does later
 HALT = 3
 OFFSET = FIRST_SEEDED_ID - 1  # the old chain's registries before the court ones, which do not carry over
-AHEAD = int(os.getenv("REPLAY_FIRST_ID", 1)) - 1  # the registries made here before the court ones
+try:
+    AHEAD = int(os.getenv("REPLAY_FIRST_ID", 1)) - 1  # the registries made here before the court ones
+except ValueError:
+    AHEAD = -1  # main halts on it, as on an id below 1
 
 
 def halt(why: str) -> NoReturn:

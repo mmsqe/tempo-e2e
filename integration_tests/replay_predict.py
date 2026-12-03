@@ -178,6 +178,8 @@ def main() -> None:
     ap.add_argument("--actual", action="store_true", help="add what the node at --rpc holds since the ramp began")
     ap.add_argument("--payer", help="for --actual: the wallet that pays for the records, to add its nUSD spent")
     args = ap.parse_args()
+    if AHEAD < 0:
+        ap.error("REPLAY_FIRST_ID is a registry id: 1 or more")
     if args.png and len(args.block_times.split(",")) + args.actual > len(COLORS):
         ap.error(f"--png draws {len(COLORS)} lines at most, the node's among them: give fewer --block-times")
     if not (args.ramp and args.per_block):  # read only then: the replay's image leaves the example out
