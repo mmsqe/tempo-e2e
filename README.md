@@ -127,6 +127,7 @@ docker run --rm \
 | `NVNMCHAIN_API` | old chain API (default `https://api.nvnmchain.io`) |
 | `REPLAY_KEY`, `REPLAY_KEY_FILE` | the signing key, or a file holding it |
 | `REPLAY_PER_BLOCK` | as in `--help`; default 2 |
+| `REPLAY_FIRST_ID` | as in `--help`; default 1 |
 | `REPLAY_WRITERS` | as in `--help` |
 
 `REPLAY_REGISTRIES` is not read by replay: `systemd/replay@.service` expands it into

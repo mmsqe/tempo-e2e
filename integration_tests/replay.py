@@ -1,6 +1,7 @@
 """Replay the old chain's US court data into a node as transactions: the court registries the export lists, in
-the old chain's id order and renumbered from 1, then each one's records in write order, so record ids, versions
-and checksum lookups come out as the old chain has them. A rerun resumes.
+the old chain's id order and renumbered from REPLAY_FIRST_ID, which is 1 unless other registries were made here
+first, then each one's records in write order, so record ids, versions and checksum lookups come out as the old
+chain has them. A rerun resumes.
 
     .venv/bin/python -m integration_tests.replay registries
     .venv/bin/python -m integration_tests.replay ids
@@ -86,6 +87,7 @@ RUNWAY = 7 * 86400  # seconds of the ramp ahead that the wallet's nUSD must pay 
 PAYOUT = 86400  # seconds of them it pays for in full even if every fee comes back, which a payout does later
 HALT = 3
 OFFSET = FIRST_SEEDED_ID - 1  # the old chain's registries before the court ones, which do not carry over
+AHEAD = int(os.getenv("REPLAY_FIRST_ID", 1)) - 1  # the registries made here before the court ones
 
 
 def halt(why: str) -> NoReturn:
@@ -212,10 +214,6 @@ class Node:
 
     def call(self, data: bytes, override: dict | None = None) -> bytes:
         return self.calls([data], override)[0]
-
-    def registry_count(self) -> int:
-        """`_registryCount`, in slot 3 above the 160-bit `_formerAdmin`."""
-        return int(self.rpc("eth_getStorageAt", ANCHORING_ADDRESS, "0x3", "latest"), 16) >> 160
 
     def record_counts(self, rids: list[int], block: str) -> list[int]:
         """`_recordCount[rid]` of each at `block`, from the mapping at slot 5."""
@@ -489,8 +487,8 @@ def _verified(registry: Registry) -> tuple[Counter, int, int, int, list[str]]:
 
 
 def verify(node: Node, old: list[Registry], chosen: list[Registry], seeded: dict[int, dict]) -> int:
-    """Every registry, the chosen ones' records, and the order a checksum several of them hold lists them in."""
-    here = node.registries()
+    """Every court registry, the chosen ones' records, and the order a checksum several of them hold lists them in."""
+    here = node.registries()[AHEAD : AHEAD + len(old)]
     tally, bad = differ(here, old, Registry._fields)
     report("registries", len(here), len(old), tally)
 
@@ -672,10 +670,12 @@ def main() -> None:
                 tell(f"replay: {status}", quiet=True)
                 posted = time.time()
             time.sleep(EVERY)
+    if AHEAD < 0:  # an empty contract would pass the check of the registries here
+        halt("REPLAY_FIRST_ID is a registry id: 1 or more")
     names = json.loads((EXPORT / "registries.json").read_text())
     court = old_registries()[OFFSET : OFFSET + len(names)]
     assert [r.name for r in court] == [r["name"] for r in names], "the export's registries are not one run of ids"
-    old = [r._replace(id=r.id - OFFSET) for r in court]
+    old = [r._replace(id=r.id - OFFSET + AHEAD) for r in court]
     chosen = old
     if args.registries:
         found = {arg: [r for r in old if str(r.id) == arg or r.name == arg] for arg in args.registries}
@@ -684,9 +684,9 @@ def main() -> None:
         # Once each: named twice, a registry's last rows would be sent again and land as second versions.
         chosen = sorted({matches[0] for matches in found.values()})
     files = {f["registry"]: f for f in json.loads((EXPORT / "manifest.json").read_text())["files"]}
-    seeded = {i: files[r["name"]] for i, r in enumerate(names, 1)}
+    seeded = {r.id: files[r.name] for r in old}
     # Rows come from the export alone, so one the old chain added since would be left out.
-    if changed := sorted({i - OFFSET for i in written_since_seed()} & seeded.keys()):
+    if changed := sorted({i - OFFSET + AHEAD for i in written_since_seed()} & seeded.keys()):
         halt("written on the old chain since the export: " + " ".join(seeded[i]["registry"] for i in changed))
 
     if args.cmd == "verify":
@@ -703,11 +703,16 @@ def main() -> None:
     # restart drops.
     while args.cmd != "records" and node.nonce(address, "pending") > node.nonce(address):
         time.sleep(0.5)
+    # Each court registry must sit at its id here, or roles and records would go to another registry.
+    here = [r[1] for r in node.registries()]
+    made = here[AHEAD : AHEAD + len(old)]
+    if len(here) < AHEAD or made != [r.name for r in old[: len(made)]]:
+        halt(f"the registries here from id {AHEAD + 1} on are not the court ones in order: check REPLAY_FIRST_ID")
     if args.cmd == "registries":
-        have = node.registry_count()
-        print(f"{have} registries here, {len(old) - have} to send", flush=True)
+        todo = old[len(made) :]
+        print(f"{len(made)} court registries here, {len(todo)} to send", flush=True)
         # A registry each to a transaction: there are only a few thousand.
-        calls = ((ANCHORING.fns.addRegistry(r.name, r.description, r.metadata).data, TX_GAS_CAP) for r in old[have:])
+        calls = ((ANCHORING.fns.addRegistry(r.name, r.description, r.metadata).data, TX_GAS_CAP) for r in todo)
         send(node, key, calls, args.per_block, "registries")
         return
 

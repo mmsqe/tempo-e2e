@@ -3,8 +3,8 @@
     .venv/bin/python -m integration_tests.replay_predict [REGISTRY...] [--ramp DATE:PER_DAY,...] [--per-block N]
     uv run --no-sync --with matplotlib python -m integration_tests.replay_predict --png predict.png
 
-The REGISTRYs, REPLAY_RAMP and REPLAY_PER_BLOCK are `replay records`'s; unset, the two variables come from
-systemd/replay.env.example.
+The REGISTRYs, REPLAY_FIRST_ID, REPLAY_RAMP and REPLAY_PER_BLOCK are `replay records`'s; unset, the last two come
+from systemd/replay.env.example.
 """
 
 import argparse
@@ -19,7 +19,7 @@ from typing import NamedTuple
 from eth_contract.erc20 import ERC20
 from tempo.constants import FEE_MANAGER_ADDRESS, PATH_USD
 
-from .replay import BASE_FEE_CAP, BASE_FEE_FLOOR, FEE_GATE, GAS_PER_RECORD, TX_GAS_CAP, Node, schedule
+from .replay import AHEAD, BASE_FEE_CAP, BASE_FEE_FLOOR, FEE_GATE, GAS_PER_RECORD, TX_GAS_CAP, Node, schedule
 from .tempo_vs_export import EXPORT
 
 PACKED = 4.9  # records a transaction on a lifted lane, where the corpus took 2.44M transactions
@@ -187,7 +187,7 @@ def main() -> None:
 
     names = [r["name"] for r in json.loads((EXPORT / "registries.json").read_text())]
     records = {f["registry"]: f["records"] for f in json.loads((EXPORT / "manifest.json").read_text())["files"]}
-    ids = {str(i): i for i in range(1, len(names) + 1)} | {name: i for i, name in enumerate(names, 1)}
+    ids = {str(i + AHEAD): i for i in range(1, len(names) + 1)} | {name: i for i, name in enumerate(names, 1)}
     if wrong := [r for r in args.registries if r not in ids]:
         ap.error(f"not a court registry's id or name: {' '.join(wrong)}")
     # Each once, as `replay records` takes them.
@@ -233,7 +233,7 @@ def main() -> None:
             + "".join(f"{n:>14,.0f}{c:>14,.0f}" for _, n, c in cells)
         )
 
-    node = held(Node(args.rpc), rids, rows, start, size, args.payer) if args.actual else []
+    node = held(Node(args.rpc), [i + AHEAD for i in rids], rows, start, size, args.payer) if args.actual else []
     if args.actual and not (node and node[-1][1]):
         print("\nthe node: no rows landed since the ramp began")
     elif node:
