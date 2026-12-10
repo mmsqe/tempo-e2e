@@ -1,0 +1,33 @@
+name: Replay check
+
+# Needs the variable REPLAY_RAMP, the records Job's, and the secrets TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID.
+# Disable it once the run is done.
+on:
+  schedule:
+    - cron: "2,7,12,17,22,27,32,37,42,47,52 * * * *" # a plain list: no step on a range
+    - cron: "57 * * * *" # also posts the status, as a run by hand does
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true # replay reads the contract's layout
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.14" # the newest has no wheels yet for some packages, which then build for minutes
+      - run: >
+          uv run python -m integration_tests.replay check --once --ramp "${{ vars.REPLAY_RAMP }}"
+          ${{ (github.event_name != 'schedule' || github.event.schedule == '57 * * * *') && '--status' || '' }}
+        env:
+          TEMPO_RPC: https://rpc.nvnm.mainnet.nvnmchain.io
+          REPLAY_ADDRESS: "0x94a2F1F9A19EF50A885625A262740EA5041fFc44"
+          REPLAY_ROWS: 11944960
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}

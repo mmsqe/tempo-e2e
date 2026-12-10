@@ -531,16 +531,23 @@ def check(
 ) -> tuple[tuple[int, int, int], int, list[str], str, list[str]]:
     """The next check's `seen`, then the rows written by the records run of `address`, `rows` rows on `share` of
     `ramp`, the payouts of held fees to it since `seen`, its status and what is wrong with it, read from the chain
-    alone. `seen` is a check's head, the nonce there and how far the nonces have run ahead of the records; the first
-    check takes None."""
+    alone. `seen` is a check's head, the nonce there and how far the nonces have run ahead of the records; a first check
+    takes None and looks back two EVERYs, so a scheduler's late run still overlaps the one before."""
     if node.lifted():  # packed there, the records outnumber the transactions the nonce counts
         halt("check counts a record a transaction, which a lifted lane packs")
     now, head = time.time(), int(node.rpc("eth_blockNumber"), 16)
-    quiet = max(bisect_right(range(head + 1), now - QUIET, key=node.timestamp) - 1, 0)  # the last block QUIET old
+
+    def block(at: float) -> int:  # the last block made by `at`
+        return max(bisect_right(range(head + 1), at, key=node.timestamp) - 1, 0)
+
+    quiet = block(now - QUIET)
     written, earlier = node.nonce(address, hex(head), NONCE_KEY), node.nonce(address, hex(quiet), NONCE_KEY)
-    # A failed record takes its nonce too, so the nonces since `seen`, or since QUIET ago, are held against the
-    # wallet's AddRecord events. Payouts to it in those blocks are news, whoever sent them.
-    since, base, ahead = seen or (quiet, earlier, 0)
+    if seen is None:
+        back = block(now - 2 * EVERY)
+        seen = (back, node.nonce(address, hex(back), NONCE_KEY), 0)
+    # A failed record takes its nonce too, so the nonces since `seen` are held against the wallet's AddRecord events.
+    # Payouts to it in those blocks are news, whoever sent them.
+    since, base, ahead = seen
     wallet, token = ("0x" + a[2:].lower().rjust(64, "0") for a in (address, PATH_USD))
     logs = (
         {"address": ANCHORING_ADDRESS, "topics": ["0x" + ANCHORING.events.AddRecord.topic.hex(), wallet]},
@@ -634,6 +641,12 @@ def main() -> None:
     )
     ap.add_argument("--ramp", help="for records and check: DATE:PER_DAY,... in UTC, the writers' rate together")
     ap.add_argument("--owner", help="for handover: the address that takes each registry's admin role from the key")
+    ap.add_argument(
+        "--once",
+        action="store_true",
+        help="for check: one check, for a scheduler to run every 5 minutes; exits 1 on a problem",
+    )
+    ap.add_argument("--status", action="store_true", help="for check --once: also post the status, or the end")
     args = ap.parse_args()
     try:  # an image sets VCS_REF; a checkout, as systemd runs, has its HEAD
         ref = os.getenv("VCS_REF") or subprocess.check_output(
@@ -666,12 +679,16 @@ def main() -> None:
                 tell(f"replay: {payout}", quiet=True)
             if problems:
                 tell("\n".join(f"replay: {p}" for p in problems))
+            elif args.once and not args.status:
+                pass
             elif written >= rows:
                 tell(f"replay: done, {status}")
                 return
             elif time.time() - posted >= SUMMARY:
                 tell(f"replay: {status}", quiet=True)
                 posted = time.time()
+            if args.once:
+                sys.exit(1 if problems else 0)
             time.sleep(EVERY)
     if AHEAD < 0:  # an empty contract would pass the check of the registries here
         halt("REPLAY_FIRST_ID is a registry id: 1 or more")
