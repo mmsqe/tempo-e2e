@@ -61,6 +61,14 @@ def test_a_network_reserve_percentile_below_50_is_refused(tmp_path):
     assert "network reserve percentile (40) must be between 50 and 100, inclusive" in _refused(node.command())
 
 
+def test_a_zero_faucet_private_key_is_refused(tmp_path):
+    """A zero faucet key stops the node at parse time instead of panicking it at startup."""
+    zero_key = "0x" + "00" * 32
+    command = dev_node(tmp_path).command()
+    command[command.index("--faucet.private-key") + 1] = zero_key
+    assert f"invalid value '{zero_key}' for '--faucet.private-key" in _refused(command)
+
+
 @pytest.mark.parametrize("debug_client", [["--debug.rpc-consensus-url", "ws://127.0.0.1:9"], ["--debug.etherscan"]])
 def test_a_debug_consensus_client_is_refused_beside_the_consensus_engine(tmp_path, debug_client):
     """A certified follower runs the consensus engine, whose forkchoice a debug client would contend (#9152)."""
