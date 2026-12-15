@@ -19,8 +19,8 @@ balanced by rows, `records` under a writer's key writes only its share, and `rev
 Rows come from NVNMCHAIN_EXPORT_DIR, and a court registry the old chain at NVNMCHAIN_API has written to since
 stops the run. Records go under one 2D nonce key, each of whose nonces lands once and in order, so a second run
 at the same time cannot write one twice. A stop that needs a person exits 3; any other failure is safe to rerun,
-and a service may restart it. A key that validators name their fee recipient has its fees paid back to it as it
-sends.
+and a service may restart it. A writing command whose node stops serving starts over once it is back, or exits
+after 10 minutes. A key that validators name their fee recipient has its fees paid back to it as it sends.
 
 `check` watches the `records` run of the wallet REPLAY_ADDRESS, REPLAY_ROWS rows in all, every 5 minutes until
 it is done, and reports one that has stopped, trails its ramp, runs low on nUSD, is due a payout of the fees held
@@ -50,6 +50,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import NoReturn
 
+import requests
 from eth_abi import decode, encode
 from eth_account import Account
 from eth_contract.erc20 import ERC20
@@ -72,6 +73,8 @@ GAS_PER_RECORD = 4_470_000  # the corpus' mean: 0.00268 nUSD a record at the flo
 WINDOW = 512  # unconfirmed transactions kept in the pool, which holds 1,024 of one nonce key by default
 RESEND = 10  # seconds between resends of the oldest sent transaction while it has not landed
 STALL = 60  # seconds it may go unlanded before the run exits
+OUTAGE = 600  # seconds a node may go without serving before the run exits
+FRESH = 10  # seconds a node's head may trail the clock: restarted, it serves an old head until it has caught up
 KNOWN = ("already known", "replacement transaction underpriced")  # a send the node already holds, as after a restart
 NONCE_KEY = int.from_bytes(b"replay")  # the 2D nonce key records go under
 PAYOUT_KEY = int.from_bytes(b"payout")  # the one a key's payouts to itself go under, apart from all it sends
@@ -157,11 +160,19 @@ def rows_of(registry: Registry, seeded: dict[int, dict]) -> list[Record]:
         ]
 
 
+class Unavailable(RuntimeError):
+    """A node's internal error, its answer to a call while it shuts down."""
+
+
+DOWN = (Unavailable, requests.ConnectionError, requests.Timeout)  # a node that is not serving
+
+
 class Node:
-    def __init__(self, url: str):
+    def __init__(self, url: str, timeout: float = 300):
         self.url = url
-        self.provider = HTTPProvider(url, request_kwargs={"timeout": 300})
+        self.provider = HTTPProvider(url, request_kwargs={"timeout": timeout})
         self.reader = None
+        self.served = 0.0  # when it last answered
 
     def rpc(self, method: str, *params):
         return self.batch(method, [list(params)])[0]
@@ -173,8 +184,24 @@ class Node:
         replies = self.provider.make_batch_request([(method, p) for p in params])
         for reply in replies:
             if "error" in reply and reply["error"].get("message") not in allowed:
-                raise RuntimeError(f"{method}: {reply['error']}")
+                error = Unavailable if reply["error"].get("code") == -32603 else RuntimeError
+                raise error(f"{method}: {reply['error']}")
+        self.served = time.time()
         return [r.get("result") for r in replies]
+
+    def wait(self, until: float) -> bool:
+        """Whether, by `until`, the node answers a call at a head under FRESH seconds old."""
+        probe = Node(self.url, FRESH)  # an answer slower than that is no fresh head either
+        while time.time() < until:
+            time.sleep(5)  # what the failed start sent lands before the next one reads its nonce
+            try:
+                head = int(probe.rpc("eth_getBlockByNumber", "latest", False)["timestamp"], 16)
+                probe.balance(PATH_USD, "latest")
+            except DOWN:
+                continue
+            if time.time() - head < FRESH:
+                return time.time() < until
+        return False
 
     def nonce(self, address: str, block: str = "latest", nonce_key: int = 0) -> int:
         """`address`'s next nonce at `block`: the protocol's, or a 2D `nonce_key`'s."""
@@ -695,6 +722,22 @@ def main() -> None:
     if args.cmd == "verify":
         raise SystemExit(1 if verify(node, old, chosen, seeded) else 0)
 
+    down = time.time()  # when the node stopped serving
+    while True:
+        began = time.time()
+        try:
+            return run(node, args, old, chosen, seeded)
+        except DOWN as e:
+            # It served this start only if it went on answering for a stall's length: one request can hang longer.
+            if node.served - began > STALL:
+                down = time.time()
+            print(f"{args.cmd}: {e}; starting over once the node serves again", file=sys.stderr, flush=True)
+            if not node.wait(down + OUTAGE):
+                raise
+
+
+def run(node: Node, args: argparse.Namespace, old: list[Registry], chosen: list[Registry], seeded: dict) -> None:
+    """One start of a writing command, which resumes from what the node holds."""
     try:
         key = (os.getenv("REPLAY_KEY") or Path(os.environ["REPLAY_KEY_FILE"]).read_text()).strip()
         address = Account.from_key(key).address
