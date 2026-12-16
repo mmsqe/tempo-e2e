@@ -468,6 +468,18 @@ def running(node, **wait):
         node.stop()
 
 
+def validator_peers(cluster) -> list[str]:
+    """The localnet validators' enodes at the loopback address they listen on, not the NAT one they advertise."""
+    return [
+        re.sub(
+            r"@[^:]+:",
+            "@127.0.0.1:",
+            Web3(Web3.HTTPProvider(cluster.node_rpc_url(v.moniker))).geth.admin.node_info()["enode"],
+        )
+        for v in cluster.config.validators
+    ]
+
+
 class ExternalNode:
     """An already-running node (``--tempo-rpc``), left running: ``stop()`` does nothing."""
 

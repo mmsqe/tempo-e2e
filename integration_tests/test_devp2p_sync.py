@@ -1,13 +1,10 @@
 """``--consensus.devp2p.finalizations`` gossips finalization certificates over devp2p (``tempo/1``), so
 a follower whose upstream RPC is gone keeps up from its peers, backlog included."""
 
-import re
-
 import pytest
-from web3 import Web3
 
 from .conftest import supervisord_net
-from .network import DEAD_UPSTREAM, FollowerNode, resolve_tempo_bin, run_binary, running
+from .network import DEAD_UPSTREAM, FollowerNode, resolve_tempo_bin, run_binary, running, validator_peers
 from .utils import poll_height, wait_height
 
 pytestmark = [pytest.mark.tempo, pytest.mark.consensus, pytest.mark.slow]
@@ -28,14 +25,9 @@ def gossip_net(request, tmp_path_factory):
 
 def _follower(cluster, base, *, gossip: bool) -> FollowerNode:
     """A follower peered with every validator over devp2p, whose upstream websocket is dead."""
-    enodes = [
-        Web3(Web3.HTTPProvider(cluster.node_rpc_url(validator.moniker))).geth.admin.node_info()["enode"]
-        for validator in cluster.config.validators
-    ]
     return FollowerNode(
         upstream=DEAD_UPSTREAM,
-        # The advertised host is whatever NAT resolution found; the validators listen on loopback.
-        trusted_peers=[re.sub(r"@[^:]+:", "@127.0.0.1:", enode) for enode in enodes],
+        trusted_peers=validator_peers(cluster),
         datadir=base / "follower",
         log_path=base / "follower.log",
         genesis=cluster.data_dir / "genesis.json",

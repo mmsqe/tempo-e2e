@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 from web3 import Web3
 
-from .network import FollowerNode, dev_node, node_log, resolve_tempo_bin, run_binary, running
+from .network import FollowerNode, dev_node, node_log, resolve_tempo_bin, run_binary, running, validator_peers
 from .utils import poll_height
 
 pytestmark = [pytest.mark.tempo, pytest.mark.slow]
@@ -72,15 +72,7 @@ def test_a_restored_follower_resumes_from_the_snapshot_anchor(consensus_net, tmp
     if not hasattr(consensus_net, "node_ws_url"):
         pytest.skip("needs the supervisord localnet (--consensus)")
     genesis = consensus_net.data_dir / "genesis.json"
-    # Validators advertise their NAT address but listen on loopback.
-    peers = [
-        re.sub(
-            r"@[^:]+:",
-            "@127.0.0.1:",
-            Web3(Web3.HTTPProvider(consensus_net.node_rpc_url(v.moniker))).geth.admin.node_info()["enode"],
-        )
-        for v in consensus_net.config.validators
-    ]
+    peers = validator_peers(consensus_net)
 
     def follower(name: str) -> FollowerNode:
         return FollowerNode(
