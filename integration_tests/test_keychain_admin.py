@@ -1,6 +1,8 @@
 """TIP-1049 admin keys and TIP-1053 authorization witnesses on AccountKeychain (T6/T5). T14 stops
 making admin keys (TIP-1137), so the tests run on a node short of it."""
 
+import time
+
 import pytest
 from eth_contract.erc20 import ERC20
 from tempo import Signer
@@ -9,12 +11,14 @@ from tempo.keychain import TokenLimit, sign_tx_access_key, sign_tx_registered_ke
 from web3.exceptions import Web3RPCError
 
 from .abi import ACCOUNT_KEYCHAIN as KC
+from .network import ACTIVATION_LEAD, dev_node, fork_schedule, running, xtask_forks
 from .utils import (
     UNKNOWN_FUNCTION,
     build_tempo_tx,
     call_revert,
     funded,
     key_restrictions,
+    latest_timestamp,
     new_account,
     prepare_tx,
     rpc,
@@ -22,6 +26,7 @@ from .utils import (
     send_signed,
     skip_before,
     transfer_call,
+    wait_for_timestamp,
 )
 
 pytestmark = pytest.mark.tempo
@@ -216,3 +221,24 @@ async def test_from_t14_no_key_becomes_an_admin(tempo):
         assert UNKNOWN_FUNCTION in await call_revert(w3, _authorize_admin(key.address), sender=root.address)
         with pytest.raises(Web3RPCError, match="InvalidKeyId"):
             await _key_sends(w3, tempo.chain_id, root, key, KC.fns.revokeKey(key.address), is_admin=True)
+
+
+async def test_from_t16_no_account_signs_through_a_self_grant(tmp_path):
+    """TIP-1209: one made before T16 stops signing and stays revocable, and a new one is refused."""
+    if "t16_time" not in xtask_forks():
+        pytest.skip("tempo-xtask cannot schedule t16_time")
+    opens = int(time.time()) + ACTIVATION_LEAD
+    with running(dev_node(tmp_path, fork_times=fork_schedule("t16_time", opens))) as node:
+        async with rpc(node) as w3:
+            root, other = await funded(w3), await funded(w3)
+            await send_call(w3, node.chain_id, root, KC.fns.authorizeKey(root.address, SECP256K1, key_restrictions()))
+            assert (await _key_transfers(w3, node.chain_id, root, root, 1))["status"] == 1
+            assert await latest_timestamp(w3) < opens, "the chain reached T16 first; raise ACTIVATION_LEAD"
+            await wait_for_timestamp(w3, opens)
+
+            tx = await prepare_tx(w3, node.chain_id, root, [transfer_call(new_account().address, 1)])
+            with pytest.raises(Web3RPCError, match="InvalidKeyId"):
+                await send_signed(w3, sign_tx_registered_key(tx, Signer(root.key.hex()), root.address))
+            self_grant = KC.fns.authorizeKey(other.address, SECP256K1, key_restrictions())
+            assert "InvalidKeyId" in await call_revert(w3, self_grant, sender=other.address)
+            assert (await send_call(w3, node.chain_id, root, KC.fns.revokeKey(root.address)))["status"] == 1

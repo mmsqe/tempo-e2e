@@ -14,7 +14,7 @@ from tempo import Signer, get_sign_payload, serialize, sign_transaction
 from tempo.constants import PATH_USD
 from tempo.contracts import ACCOUNT_KEYCHAIN_ADDRESS
 from tempo.keychain import KeyAuthorization, KeychainSignature, sign_tx_registered_key
-from web3.exceptions import TransactionNotFound, Web3RPCError
+from web3.exceptions import ContractLogicError, TransactionNotFound, Web3RPCError
 
 from .abi import ACCOUNT_KEYCHAIN as KC
 from .abi import CONFIGURABLE_ACCOUNT as CA
@@ -22,6 +22,7 @@ from .abi import CONFIGURABLE_ACCOUNT_ADDRESS
 from .abi import SIGNATURE_VERIFIER as SIG
 from .abi import TIP20_CHANNEL_RESERVE as CR
 from .network import dev_node, running
+from .pq import PqKey, ml_dsa_key, slh_dsa_key
 from .utils import (
     RETURN_42_INIT,
     SET_CODE_GAS,
@@ -108,11 +109,7 @@ class Multisig:
         account, version = to_canonical_address(self.address), self.version.to_bytes(8, "big")
         approved = keccak(b"tempo:configurable-account:signature" + digest + account + version)
         chosen = {s.address for s in signers} if signers is not None else None
-        approvals = [
-            Signer(owner.key.hex()).sign(approved).to_canonical_bytes()
-            for owner, _ in self.owners
-            if chosen is None or owner.address in chosen
-        ]
+        approvals = [_approve(owner, approved) for owner, _ in self.owners if chosen is None or owner.address in chosen]
         entries = [[to_canonical_address(owner.address), weight] for owner, weight in self.owners]
         return b"\x05" + rlp.encode([account, [self.salt, self.version, self.threshold, entries], approvals])
 
@@ -137,9 +134,21 @@ def _set(threshold: int, owners) -> bytes:
     return bytes([threshold, len(owners)]) + entries
 
 
+def _approve(owner, digest: bytes) -> bytes:
+    """``owner``'s approval of ``digest``: a post-quantum key's prefixed signature, or 65 secp256k1 bytes."""
+    if isinstance(owner, PqKey):
+        return owner.sign(digest)
+    return Signer(owner.key.hex()).sign(digest).to_canonical_bytes()
+
+
+def ranked(*pairs) -> tuple:
+    """``(owner, weight)`` pairs sorted by address, as a configuration lists them."""
+    return tuple(sorted(pairs, key=lambda o: int(o[0].address, 16)))
+
+
 def owners(*weights: int) -> tuple:
     """Fresh owner keys of ``weights``, sorted by address."""
-    return tuple(sorted(((new_account(), w) for w in weights), key=lambda o: int(o[0].address, 16)))
+    return ranked(*((new_account(), w) for w in weights))
 
 
 async def derived(w3, threshold: int, keys) -> Multisig:
@@ -538,6 +547,76 @@ class TestVouchers:
             assert "RootKeyRetired" in await call_revert(w3, opening, sender=payer.address)
             channel = (payer.address, root.address, ZERO_ADDRESS, PATH_USD, bytes(32), ZERO_ADDRESS, bytes(32))
             assert UNKNOWN_FUNCTION in await call_revert(w3, CR.fns.verifyVoucher(channel, 1, b""))
+
+
+@pytest.fixture(params=[slh_dsa_key, ml_dsa_key], ids=["slh-dsa", "ml-dsa"])
+async def pq_key(request, w3):
+    """A fresh key of each type; skips on a node that cannot verify it."""
+    await skip_before(w3, "T15")
+    key, digest = request.param(), bytes(32)
+    try:
+        await SIG.fns.recover(digest, key.sign(digest)).call(w3)
+    except ContractLogicError:
+        pytest.skip("tempo has no post-quantum keys")
+    return key
+
+
+async def _signed_by(w3, chain_id: int, key, calls):
+    """A transaction from ``key``'s own address, signed by it."""
+    tx = await prepare_tx(w3, chain_id, key, calls)
+    return tx._replace_fields(sender_signature=Envelope(key.sign(get_sign_payload(tx))), sender_address=key.address)
+
+
+class TestPostQuantumKeys:
+    async def test_a_key_sends_from_its_own_address(self, w3, chain_id, pq_key):
+        """Its intrinsic gas adds the key's verification and its signature's calldata, less the 3,000 a secp256k1
+        sender already pays."""
+        await fund(w3, pq_key.address)
+        recipient = new_account().address
+        signed = await _signed_by(w3, chain_id, pq_key, [transfer_call(recipient, 5)])
+        receipt = await send_signed(w3, signed)
+        classical = await send_call(w3, chain_id, await funded(w3), **transfer_call(new_account().address, 5))
+        calldata = sum(16 if byte else 4 for byte in signed.sender_signature.raw)
+        assert receipt["gasUsed"] - classical["gasUsed"] == pq_key.verify_gas - 3_000 + calldata
+        assert await ERC20.fns.balanceOf(recipient).call(w3, to=PATH_USD) == 5
+
+    async def test_a_key_approves_beside_a_classical_owner(self, w3, chain_id, pq_key):
+        """Alone it falls short of a threshold of two."""
+        account = Multisig.derived(2, ranked((new_account(), 1), (pq_key, 1)))
+        await fund(w3, account.address)
+        transfer = [transfer_call(new_account().address, 1)]
+        with pytest.raises(Web3RPCError, match="invalid transaction signature"):
+            await account.send(w3, chain_id, transfer, signers=[pq_key])
+        assert (await account.send(w3, chain_id, transfer))["status"] == 1
+
+    async def test_a_key_signs_as_an_access_key(self, w3, chain_id, pq_key):
+        parent = await funded(w3)
+        await send_call(w3, chain_id, parent, KC.fns.authorizeKey(pq_key.address, pq_key.key_type, key_restrictions()))
+        assert (await KC.fns.getKey(parent.address, pq_key.address).call(w3))[0] == pq_key.key_type
+        tx = await prepare_tx(w3, chain_id, parent, [transfer_call(new_account().address, 1)])
+        inner = pq_key.sign(KeychainSignature.signing_hash(get_sign_payload(tx), parent.address))
+        signature = KeychainSignature(raw=b"\x04" + to_canonical_address(parent.address) + inner)
+        receipt = await send_signed(w3, tx._replace_fields(sender_signature=signature, sender_address=parent.address))
+        assert receipt["status"] == 1
+
+    async def test_the_signature_verifier_recovers_a_key(self, w3, pq_key):
+        digest = os.urandom(32)
+        signature = pq_key.sign(digest)
+        assert to_checksum_address(await SIG.fns.recover(digest, signature).call(w3)) == pq_key.address
+        assert await SIG.fns.verify(pq_key.address, digest, signature).call(w3)
+        assert "InvalidSignature" in await call_revert(w3, SIG.fns.verify(pq_key.address, os.urandom(32), signature))
+
+    async def test_before_t15_no_key_signs(self, held_back, pq_key):
+        node = held_back("t15_time")
+        async with rpc(node) as w3:
+            await fund(w3, pq_key.address)
+            signed = await _signed_by(w3, node.chain_id, pq_key, [transfer_call(new_account().address, 1)])
+            with pytest.raises(Web3RPCError, match="signature type is not active at this hardfork"):
+                await send_signed(w3, signed)
+            digest = os.urandom(32)
+            assert "InvalidFormat" in await call_revert(w3, SIG.fns.recover(digest, pq_key.sign(digest)))
+            grant = KC.fns.authorizeKey(pq_key.address, pq_key.key_type, key_restrictions())
+            await call_revert(w3, grant, sender=(await funded(w3)).address)
 
 
 class TestBeforeT14:

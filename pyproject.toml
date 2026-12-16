@@ -18,6 +18,8 @@ dev = [
     "flaky>=3.8.1",
     "pytest-github-actions-annotate-failures>=0.3.0",
     "ruff>=0.15.0",
+    "dilithium-py>=1.5.1",  # ML-DSA-65 (FIPS 204) signer, pure Python
+    "slh-dsa>=0.2.5",  # SLH-DSA (FIPS 205) signer, pure Python
 ]
 
 [tool.uv.sources]
