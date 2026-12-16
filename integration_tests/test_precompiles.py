@@ -10,7 +10,6 @@ from tempo.constants import (
     TIP20_CHANNEL_RESERVE_ADDRESS,
     TIP20_FACTORY_ADDRESS,
     TIP403_REGISTRY_ADDRESS,
-    VALIDATOR_CONFIG_ADDRESS,
     VALIDATOR_CONFIG_V2_ADDRESS,
 )
 
@@ -48,7 +47,7 @@ _PRECOMPILE_CASES = [
     ("TIP20Factory.isTIP20", TIP20_FACTORY_ADDRESS, bytes(TIP20_FACTORY.fns.isTIP20(PATH_USD).data)),
     ("Nonce.getNonce", NONCE_ADDRESS, bytes(NONCE.fns.getNonce(PATH_USD, 1).data)),
     ("TIP403.policyIdCounter", TIP403_REGISTRY_ADDRESS, bytes(TIP403.fns.policyIdCounter().data)),
-    ("ValidatorConfig.validatorCount", VALIDATOR_CONFIG_ADDRESS, _VALIDATOR_COUNT),
+    # ValidatorConfig V1 reverts every call from T15 (#9350).
     ("ValidatorConfigV2.validatorCount", VALIDATOR_CONFIG_V2_ADDRESS, _VALIDATOR_COUNT),
     ("AddressRegistry.isVirtualAddress", ADDRESS_REGISTRY_ADDRESS, _IS_VIRTUAL),
     ("StorageCredits.balanceOf", STORAGE_CREDITS_ADDRESS, bytes(STORAGE_CREDITS.fns.balanceOf(PATH_USD).data)),

@@ -1,6 +1,7 @@
 """Snapshots: `tempo snapshot-manifest` archives a stopped node, `tempo download` restores it.
 
-A dev node keeps no finalizations, so its round trip skips consensus; a follower's carries them.
+Consensus state is always packaged (#9526), so a follower's datadir can be archived and a dev node's, which
+holds no finalizations, cannot.
 """
 
 import functools
@@ -14,7 +15,7 @@ from pathlib import Path
 import pytest
 from web3 import Web3
 
-from .network import FollowerNode, TempoNode, dev_node, free_port, node_log, resolve_tempo_bin, run_binary, running
+from .network import FollowerNode, dev_node, free_port, node_log, resolve_tempo_bin, run_binary, running
 from .utils import poll_height
 
 pytestmark = [pytest.mark.tempo, pytest.mark.slow]
@@ -55,20 +56,15 @@ def _download(archives: Path, datadir: Path, genesis: Path, *args: str) -> None:
             server.shutdown()
 
 
-def test_a_downloaded_snapshot_keeps_the_chain(tmp_path):
+def test_a_dev_node_cannot_be_archived(tmp_path):
+    """Not with ``--skip-consensus`` either, which is ignored now."""
     node = dev_node(tmp_path)
-    with running(node, want_block=30):
-        last = Web3(Web3.HTTPProvider(node.rpc_url)).eth.get_block("latest")
+    with running(node, want_block=3):
+        pass
 
-    tip = _snapshot(node.datadir, tmp_path / "snapshot", node.chain_id, "--skip-consensus")["block"]
-    assert tip >= last["number"], f"snapshot ends at {tip}, the node had served {last['number']}"
-    _download(tmp_path / "snapshot", tmp_path / "restored", node.genesis, "--skip-consensus")
-
-    restored = TempoNode(
-        datadir=tmp_path / "restored", log_path=tmp_path / "restored.log", genesis=node.genesis, http_port=free_port()
-    )
-    with running(restored, want_block=tip + 1):
-        assert Web3(Web3.HTTPProvider(restored.rpc_url)).eth.get_block(last["number"])["hash"] == last["hash"]
+    with pytest.raises(RuntimeError, match="no finalization certificates found") as refused:
+        _snapshot(node.datadir, tmp_path / "snapshot", node.chain_id, "--chain", str(node.genesis), "--skip-consensus")
+    assert "deprecated flag `--skip-consensus` ignored" in str(refused.value)
 
 
 @pytest.mark.consensus

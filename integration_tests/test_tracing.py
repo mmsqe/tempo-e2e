@@ -127,15 +127,15 @@ class TestBatch:
         assert both == create + call and {depth for *_, depth in both} == {2}
 
     async def test_the_root_reports_its_tx(self, w3, funded_account, batch):
-        """Alone or in a batch, the root carries the tx's sender and gas. The default tracer follows the root's own
-        steps and status: it logs none, and reports `failed` whatever the tx's outcome."""
+        """Alone or in a batch, the root carries the tx's sender and gas. The default tracer logs none of the
+        root's own steps, and since evm2 #1176 its `failed` is the tx's outcome."""
         for tx_hash in batch[1]:
             gas_used = (await w3.eth.get_transaction_receipt(tx_hash))["gasUsed"]
             root = await trace_tx(w3, tx_hash, CALL_TRACER)
             assert HexBytes(root["from"]) == HexBytes(funded_account.address)
             assert int(root["gasUsed"], 16) == gas_used and "error" not in root, root
             default = await trace_tx(w3, tx_hash)
-            assert (default["gas"], default["failed"], default["structLogs"]) == (gas_used, True, []), default
+            assert (default["gas"], default["failed"], default["structLogs"]) == (gas_used, False, []), default
 
     async def test_a_self_destruct_is_traced_once(self, w3, chain_id, funded_account, deploy):
         """The root takes its last call's outcome, yet destroys nothing itself."""
