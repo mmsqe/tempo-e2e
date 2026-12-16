@@ -7,7 +7,7 @@ import pytest
 from web3 import Web3
 
 from .conftest import supervisord_net
-from .network import DEAD_UPSTREAM, FollowerNode, free_port, resolve_tempo_bin, run_binary, running
+from .network import DEAD_UPSTREAM, FollowerNode, resolve_tempo_bin, run_binary, running
 from .utils import poll_height, wait_height
 
 pytestmark = [pytest.mark.tempo, pytest.mark.consensus, pytest.mark.slow]
@@ -39,7 +39,6 @@ def _follower(cluster, base, *, gossip: bool) -> FollowerNode:
         datadir=base / "follower",
         log_path=base / "follower.log",
         genesis=cluster.data_dir / "genesis.json",
-        http_port=free_port(),
         extra_args=[f"{GOSSIP}={str(gossip).lower()}"],  # spelled out: on by default since v1.16
     )
 

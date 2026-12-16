@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 from web3 import Web3
 
-from .network import FollowerNode, dev_node, free_port, node_log, resolve_tempo_bin, run_binary, running
+from .network import FollowerNode, dev_node, node_log, resolve_tempo_bin, run_binary, running
 from .utils import poll_height
 
 pytestmark = [pytest.mark.tempo, pytest.mark.slow]
@@ -89,7 +89,6 @@ def test_a_restored_follower_resumes_from_the_snapshot_anchor(consensus_net, tmp
             datadir=tmp_path / name,
             log_path=tmp_path / f"{name}.log",
             genesis=genesis,
-            http_port=free_port(),
         )
 
     source = follower("source")

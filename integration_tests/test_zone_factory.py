@@ -23,7 +23,6 @@ from .network import (
     ACTIVATION_LEAD,
     TempoNode,
     fork_schedule,
-    free_port,
     generate_dev_genesis,
     genesis_alloc,
     running,
@@ -65,7 +64,7 @@ def past_t12(base: Path, *, zone_owner: str = UPSTREAM_ZONE_OWNER, next_zone_id:
     storage, slot = launch["alloc"][ZONE_FACTORY_ADDRESS.lower()]["storage"], f"0x{0:064x}"
     storage[slot] = f"0x{int(storage[slot], 16) >> 32 << 32 | next_zone_id:064x}"
     genesis.write_text(json.dumps(launch))
-    node = TempoNode(datadir=base / "node0", log_path=base / "node.log", genesis=genesis, http_port=free_port())
+    node = TempoNode(datadir=base / "node0", log_path=base / "node.log", genesis=genesis)
     with running(node, timeout=ACTIVATION_LEAD + 90, want_timestamp=activation):
         yield node
 

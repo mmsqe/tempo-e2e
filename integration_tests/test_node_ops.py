@@ -12,7 +12,6 @@ from .network import (
     FollowerNode,
     default_genesis,
     dev_node,
-    free_port,
     generate_dev_genesis,
     node_log,
     patched_node,
@@ -69,7 +68,6 @@ def test_a_debug_consensus_client_is_refused_beside_the_consensus_engine(tmp_pat
         upstream="ws://127.0.0.1:9",
         datadir=tmp_path / "node",
         log_path=tmp_path / "node.log",
-        http_port=free_port(),
         extra_args=debug_client,
     )
     assert "only allowed with --dev or --follow.nocertify" in _refused(node.command())
@@ -82,7 +80,6 @@ def test_a_follower_logs_only_the_origin_of_its_upstream(tmp_path):
         genesis=generate_dev_genesis(tmp_path / "genesis", dkg=True),
         datadir=tmp_path / "node",
         log_path=tmp_path / "node.log",
-        http_port=free_port(),
     )
     with running(node, timeout=60, want_block=0):
         deadline = time.monotonic() + 30

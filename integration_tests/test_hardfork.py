@@ -34,7 +34,6 @@ from .network import (
     dev_node,
     fork_flags,
     fork_schedule,
-    free_port,
     generate_dev_genesis,
     genesis_alloc,
     patched_node,
@@ -106,7 +105,7 @@ def boundary_forks() -> tuple[str, ...]:
 
 
 def _node(base: Path, genesis: Path) -> TempoNode:
-    return TempoNode(datadir=base / "node0", log_path=base / "node.log", genesis=genesis, http_port=free_port())
+    return TempoNode(datadir=base / "node0", log_path=base / "node.log", genesis=genesis)
 
 
 def _lane_forks() -> tuple[str, ...]:

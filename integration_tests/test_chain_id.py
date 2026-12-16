@@ -89,7 +89,6 @@ class TestBootnodes:
                 genesis=generate_dev_genesis(tmp_path / "genesis", chain_id=chain_id, dkg=True),
                 datadir=tmp_path / "node",
                 log_path=tmp_path / "node.log",
-                http_port=free_port(),
                 extra_args=["--nat", "none", *args],  # no public-ip lookups through the proxy
             )
             with running(node, timeout=60, want_block=0):

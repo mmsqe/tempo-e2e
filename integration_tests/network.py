@@ -28,6 +28,8 @@ FAUCET_TOKEN = "0x20c0000000000000000000000000000000000000"
 FAUCET_AMOUNT = 1_000_000_000_000_000
 
 DEFAULT_HTTP_PORT = 8545
+# How reth names a port it could not bind, such as "address 0.0.0.0:62459 (listener service) is already in use".
+PORT_TAKEN = re.compile(r"address \S+:(\d+) \([^)]*\) is already in use")
 
 # A follower's upstream that refuses: the discard port, so no block comes over websocket.
 DEAD_UPSTREAM = "ws://127.0.0.1:9"
@@ -230,7 +232,7 @@ class TempoNode:
         *,
         datadir: Path,
         log_path: Path,
-        http_port: int = DEFAULT_HTTP_PORT,
+        http_port: int | None = None,
         ws_port: int | None = None,
         p2p_port: int | None = None,
         genesis: Path | None = None,
@@ -240,10 +242,10 @@ class TempoNode:
     ):
         self.datadir = Path(datadir)
         self.log_path = Path(log_path)
-        self.http_port = http_port
-        self.ws_port = ws_port or free_port()
-        # Randomize the P2P + auth-RPC ports so multiple nodes can run at once (xdist, node-ops).
-        self.p2p_port = p2p_port or free_port()
+        # Free ports unless given, so nodes can run side by side.
+        given = {"http_port": http_port, "ws_port": ws_port, "p2p_port": p2p_port}
+        self._picked = {"auth_port", *(name for name, port in given.items() if not port)}
+        self.http_port, self.ws_port, self.p2p_port = (port or free_port() for port in given.values())
         self.auth_port = free_port()
         self.genesis = Path(genesis) if genesis else default_genesis()
         self.binary = binary or resolve_tempo_bin()
@@ -327,16 +329,31 @@ class TempoNode:
         )
         return self
 
-    def wait_for_rpc(self, timeout: float = 180.0, want_block: int = 1, want_timestamp: int | None = None) -> TempoNode:
-        """Poll the HTTP RPC until ``block >= want_block`` and, if given, ``want_timestamp``; cache the chain id."""
+    def wait_for_rpc(
+        self, timeout: float = 180.0, want_block: int = 1, want_timestamp: int | None = None, *, retries: int = 2
+    ) -> TempoNode:
+        """Poll the HTTP RPC until ``block >= want_block`` and, if given, ``want_timestamp``; cache the chain id.
+        A node that exits because another process took one of its picked ports starts again on a fresh one."""
 
         def check_alive():
             if self.proc is not None and self.proc.poll() is not None:
                 raise RuntimeError(f"node exited early (code {self.proc.returncode}); see {self.log_path}")
 
-        self.chain_id = _poll_rpc(
-            self.rpc_url, timeout=timeout, want_block=want_block, want_timestamp=want_timestamp, check_alive=check_alive
-        )
+        try:
+            self.chain_id = _poll_rpc(
+                self.rpc_url,
+                timeout=timeout,
+                want_block=want_block,
+                want_timestamp=want_timestamp,
+                check_alive=check_alive,
+            )
+        except RuntimeError:
+            port = int(taken[1]) if (taken := PORT_TAKEN.search(node_log(self))) else None
+            lost = next((name for name in self._picked if getattr(self, name) == port), None)
+            if lost is None or not retries:
+                raise
+            setattr(self, lost, free_port())
+            return self.start().wait_for_rpc(timeout, want_block, want_timestamp, retries=retries - 1)
         return self
 
     def stop(self) -> None:
@@ -420,7 +437,7 @@ def dev_node(
     pathusd_balances: Path | None = None,
     **kwargs,
 ) -> TempoNode:
-    """A ``--dev`` node in ``base/devnet/node0`` beside a fresh ``genesis.json``, on a free HTTP port unless given."""
+    """A ``--dev`` node in ``base/devnet/node0`` beside a fresh ``genesis.json``."""
     devnet = base / "devnet"
     genesis = generate_dev_genesis(
         devnet,
@@ -430,17 +447,16 @@ def dev_node(
         fee_wallets=fee_wallets,
         pathusd_balances=pathusd_balances,
     )
-    kwargs.setdefault("http_port", free_port())
     return TempoNode(datadir=devnet / "node0", log_path=devnet / log_name, genesis=genesis, **kwargs)
 
 
 def patched_node(base: Path, genesis: Path, patch) -> TempoNode:
-    """A node in ``base`` on a copy of ``genesis`` that ``patch`` edits in place, on a free HTTP port."""
+    """A node in ``base`` on a copy of ``genesis`` that ``patch`` edits in place."""
     spec = json.loads(genesis.read_text())
     patch(spec)
     copy = base / "genesis.json"
     copy.write_text(json.dumps(spec))
-    return TempoNode(datadir=base / "node0", log_path=base / "node.log", genesis=copy, http_port=free_port())
+    return TempoNode(datadir=base / "node0", log_path=base / "node.log", genesis=copy)
 
 
 @contextmanager

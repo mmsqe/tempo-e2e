@@ -10,7 +10,7 @@ import pytest
 
 from . import replay
 from .anchoring import Registry, genesis_with_anchoring, new_registry, records, registries
-from .network import TempoNode, free_port, running
+from .network import TempoNode, running
 from .replay import HALT, OFFSET
 from .utils import funded, rpc
 
@@ -23,7 +23,7 @@ COURTS = {"us-ca1": ["a", "b", "shared"], "us-ca10": ["shared", "c"]}  # each co
 def node(tmp_path):
     """A dev node with the contract in genesis and no registry."""
     genesis = genesis_with_anchoring(tmp_path)
-    node = TempoNode(datadir=tmp_path / "node0", log_path=tmp_path / "node.log", genesis=genesis, http_port=free_port())
+    node = TempoNode(datadir=tmp_path / "node0", log_path=tmp_path / "node.log", genesis=genesis)
     with running(node):
         yield node
 

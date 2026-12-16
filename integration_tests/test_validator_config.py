@@ -228,7 +228,6 @@ class TestJoiningTheCommittee:
                 datadir=tmp_path / "node",
                 log_path=tmp_path / "newcomer.log",
                 genesis=onboarding_net.data_dir / "genesis.json",
-                http_port=free_port(),
             )
             with running(node, want_block=0):
                 deadline = time.time() + self.SHARE_TIMEOUT

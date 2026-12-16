@@ -12,7 +12,7 @@ from typing import NamedTuple
 from eth_utils import keccak, to_checksum_address
 
 from .abi import ANCHORING, ANCHORING_ADDRESS
-from .network import TempoNode, default_genesis, free_port, generate_dev_genesis, resolve_tempo_bin, run_binary, running
+from .network import TempoNode, default_genesis, generate_dev_genesis, resolve_tempo_bin, run_binary, running
 from .utils import deploy_contract, emitted, init_code, send_call
 
 LAYOUT = Path(__file__).parent.parent / "contracts" / "layout"
@@ -131,7 +131,6 @@ def anchoring_node(base: Path, *, owner: str | None = None, extra_args: list[str
         datadir=base / "node0",
         log_path=base / "node.log",
         genesis=genesis,
-        http_port=free_port(),
         extra_args=extra_args,
     )
     try:
