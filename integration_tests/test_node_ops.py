@@ -5,11 +5,24 @@ import subprocess
 import time
 
 import pytest
+import requests
 from web3 import Web3
 
-from .network import FollowerNode, default_genesis, dev_node, free_port, patched_node, resolve_tempo_bin, running
+from .network import (
+    FollowerNode,
+    default_genesis,
+    dev_node,
+    free_port,
+    generate_dev_genesis,
+    node_log,
+    patched_node,
+    resolve_tempo_bin,
+    running,
+)
 
 pytestmark = pytest.mark.slow
+
+RECONNECT_URL = re.compile(r"connecting to upstream node failed.* url=(\S+)")
 
 
 def test_restart_resumes_from_persisted_state(tmp_path):
@@ -62,6 +75,22 @@ def test_a_debug_consensus_client_is_refused_beside_the_consensus_engine(tmp_pat
     assert "only allowed with --dev or --follow.nocertify" in _refused(node.command())
 
 
+def test_a_follower_logs_only_the_origin_of_its_upstream(tmp_path):
+    """#9499: the reconnect warning leaves out the URL's credentials, path and query."""
+    node = FollowerNode(
+        upstream="ws://user:secret@127.0.0.1:9/path?token=secret",
+        genesis=generate_dev_genesis(tmp_path / "genesis", dkg=True),
+        datadir=tmp_path / "node",
+        log_path=tmp_path / "node.log",
+        http_port=free_port(),
+    )
+    with running(node, timeout=60, want_block=0):
+        deadline = time.monotonic() + 30
+        while not (urls := RECONNECT_URL.findall(node_log(node))) and time.monotonic() < deadline:
+            time.sleep(0.5)
+    assert set(urls) == {"ws://127.0.0.1:9"}
+
+
 def _consensus_info(*args: str) -> subprocess.CompletedProcess:
     return subprocess.run([resolve_tempo_bin(), "consensus", "info", *args], capture_output=True, text=True, timeout=60)
 
@@ -91,3 +120,26 @@ def test_a_dev_chain_builds_on_a_genesis_ahead_of_the_clock(tmp_path):
         blocks = [w3.eth.get_block(number) for number in range(4)]
         stamps = [block["timestamp"] * 1000 + int(block["timestampMillisPart"], 16) for block in blocks]
         assert [later - earlier for earlier, later in zip(stamps, stamps[1:])] == [1, 1, 1]
+
+
+def test_payload_prewarming_turns_back_on(tmp_path):
+    """#9190: ``--builder.disable-prewarming`` takes a value, so ``=false`` undoes #9175's default."""
+    with running(dev_node(tmp_path, extra_args=["--builder.disable-prewarming=false"]), timeout=60, want_block=3):
+        pass
+
+
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [([], (200, 403, 200)), (["--http.vhosts", "rpc.example.com"], (403, 200, 200))],
+    ids=["default", "listed"],
+)
+def test_a_loopback_listener_answers_only_hosts_it_knows(tmp_path, flags, expected):
+    """reth #28824: a name other than localhost gets 403 unless ``--http.vhosts`` lists it. A list replaces
+    localhost; an IP address always passes, and a port never counts."""
+    node = dev_node(tmp_path, extra_args=flags)
+    node.http_addr = "127.0.0.1"  # --tidx binds 0.0.0.0, where any host passes
+    call = {"jsonrpc": "2.0", "id": 1, "method": "eth_chainId", "params": []}
+    with running(node):
+        hosts = (f"localhost:{node.http_port}", "rpc.example.com:443", f"127.0.0.1:{node.http_port}")
+        statuses = [requests.post(node.rpc_url, json=call, headers={"Host": h}, timeout=10).status_code for h in hosts]
+        assert tuple(statuses) == expected

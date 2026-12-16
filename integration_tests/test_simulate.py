@@ -4,7 +4,7 @@ import pytest
 from eth_contract.erc20 import ERC20
 from tempo.constants import PATH_USD
 
-from .utils import TRANSFER_TOPIC, funded, new_account, rpc_result, suggested_max_fee
+from .utils import SPIN_RUNTIME, TRANSFER_TOPIC, funded, new_account, rpc_result, suggested_max_fee
 
 pytestmark = pytest.mark.tempo
 
@@ -119,3 +119,24 @@ async def test_a_call_from_a_sender_without_fee_tokens_names_its_fee(w3):
     request = {"from": poor, "to": PATH_USD, "input": "0x" + bytes(ERC20.fns.balanceOf(poor).data).hex()}
     request |= {"feeToken": PATH_USD, "gas": hex(1_000_000), "maxFeePerGas": hex(await suggested_max_fee(w3))}
     assert int(await rpc_result(w3, "eth_call", [request, "latest"]), 16) == 0
+
+
+@pytest.mark.parametrize(
+    "blocks, calls, refusal", [(1, 4097, "too many calls in simulation payload"), (257, 1, "too many blocks")]
+)
+async def test_a_payload_past_the_limits_is_refused(w3, blocks, calls, refusal):
+    """#9573: ``tempo_simulateV1`` takes eth_simulateV1's block and call limits."""
+    call = transfer(new_account().address, new_account().address)
+    payload = {"blockStateCalls": [{"calls": [call] * calls} for _ in range(blocks)]}
+    resp = await w3.provider.make_request("tempo_simulateV1", [payload, "latest"])
+    assert resp["error"]["message"] == refusal
+
+
+async def test_calls_past_the_general_lane_are_refused(w3):
+    """#9445: a simulated block keeps to the 30M general lane, as a built one does."""
+    spin = "0x" + "5b" * 20
+    calls = [{"from": new_account().address, "to": spin, "gas": hex(16_000_000)}] * 2
+    block = {"stateOverrides": {spin: {"code": "0x" + SPIN_RUNTIME.hex()}}, "calls": calls}
+    payload = {"blockStateCalls": [block], "validation": False}
+    resp = await w3.provider.make_request("tempo_simulateV1", [payload, "latest"])
+    assert resp["error"]["message"] == "transaction exceeds its gas lane"

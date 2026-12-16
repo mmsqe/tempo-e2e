@@ -4,13 +4,26 @@ import pytest
 from eth_contract.erc20 import ERC20
 from tempo.constants import ALPHA_USD, PATH_USD
 
-from .utils import funded, new_account, send_call, send_calls, skip_before, transfer_call
+from .utils import (
+    COLD_ACCOUNT_ACCESS,
+    WARM_ACCOUNT_ACCESS,
+    assert_second_call_is_warm,
+    fund,
+    funded,
+    new_account,
+    send_call,
+    send_calls,
+    send_signed,
+    sign_sponsored,
+    skip_before,
+    transfer_call,
+    without_zero_bytes,
+)
 
 pytestmark = pytest.mark.tempo
 
 SSTORE_CREATE_COST = 250_000  # TIP-1000: creating a new state element
 TX_GAS_CAP = 30_000_000  # TIP-1010: per-transaction gas limit cap
-COLD_ACCOUNT_ACCESS, WARM_ACCOUNT_ACCESS = 2_600, 100
 
 
 async def _transfer_gas(w3, chain_id, sender, recipient):
@@ -105,3 +118,15 @@ async def test_a_repeated_batch_target_pays_warm_access(w3, chain_id):
     await batch(first)  # the sender's first tx pays for creating its account
     repeated, fresh = await batch(first, second, second), await batch(first, second, third)
     assert fresh - repeated == COLD_ACCOUNT_ACCESS - WARM_ACCOUNT_ACCESS
+
+
+async def test_a_batch_call_to_the_fee_payer_pays_warm_access(w3, chain_id):
+    """#9404: validation warms a separate fee payer."""
+    await skip_before(w3, "T14")
+    sender, payer = new_account(), without_zero_bytes(new_account)
+    await fund(w3, payer.address)
+
+    async def send(calls):
+        return await send_signed(w3, await sign_sponsored(w3, chain_id, sender, payer, calls))
+
+    await assert_second_call_is_warm(send, payer.address)

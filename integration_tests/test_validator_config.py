@@ -16,10 +16,11 @@ from tempo.constants import VALIDATOR_CONFIG_V2_ADDRESS as V2_ADDR
 from tempo.devnet.supervisor import _trusted_peers
 
 from .abi import CURRENT_COMMITTEE, FEE
+from .abi import VALIDATOR_CONFIG as V1
 from .abi import VALIDATOR_CONFIG_V2 as V2
 from .conftest import supervisord_net
 from .network import ValidatorNode, free_port, gas_token_flags, running
-from .utils import GENESIS_ADMIN, call_revert, new_account, rpc, send_call, send_type_2, skip_before
+from .utils import GENESIS_ADMIN, UNKNOWN_FUNCTION, call_revert, new_account, rpc, send_call, send_type_2, skip_before
 
 pytestmark = pytest.mark.tempo
 
@@ -171,6 +172,23 @@ class TestRefusals:
             pubkey, signature, egress, fee = enrolment(await w3.eth.chain_id, joiner, MAPPED, egress=MAPPED_IP)
             add = V2.fns.addValidator(joiner, pubkey, MAPPED, egress, fee, signature)
             assert await w3.eth.call({"from": owner.address, "to": V2_ADDR, "data": add.data})
+
+
+class TestMigrationRetired:
+    """#9350: from T15 V1 and V2's migration calls are unknown selectors."""
+
+    MIGRATION = (V2.fns.migrateValidator(0), V2.fns.initializeIfMigrated())
+
+    async def test_from_t15_they_are_unknown(self, w3, owner):
+        await skip_before(w3, "T15")
+        for call in (V1.fns.validatorCount(), *self.MIGRATION):
+            assert UNKNOWN_FUNCTION in await call_revert(w3, call, sender=owner.address), call
+
+    async def test_before_t15_they_dispatch(self, held_back, owner):
+        async with rpc(held_back("t15_time")) as w3:
+            assert await V1.fns.validatorCount().call(w3) == 0
+            for call in self.MIGRATION:
+                assert UNKNOWN_FUNCTION not in await call_revert(w3, call, sender=owner.address), call
 
 
 @pytest.fixture(scope="module")

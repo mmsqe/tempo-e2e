@@ -4,6 +4,7 @@ tempo-py has none."""
 
 import os
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 import pytest
 import rlp
@@ -12,15 +13,21 @@ from eth_utils import keccak, to_canonical_address, to_checksum_address
 from tempo import Signer, get_sign_payload, serialize, sign_transaction
 from tempo.constants import PATH_USD
 from tempo.contracts import ACCOUNT_KEYCHAIN_ADDRESS
-from tempo.keychain import KeychainSignature, sign_tx_registered_key
+from tempo.keychain import KeyAuthorization, KeychainSignature, sign_tx_registered_key
 from web3.exceptions import TransactionNotFound, Web3RPCError
 
 from .abi import ACCOUNT_KEYCHAIN as KC
 from .abi import CONFIGURABLE_ACCOUNT as CA
 from .abi import CONFIGURABLE_ACCOUNT_ADDRESS
 from .abi import SIGNATURE_VERIFIER as SIG
+from .abi import TIP20_CHANNEL_RESERVE as CR
+from .network import dev_node, running
 from .utils import (
     RETURN_42_INIT,
+    SET_CODE_GAS,
+    UNKNOWN_FUNCTION,
+    ZERO_ADDRESS,
+    assert_second_call_is_warm,
     call_revert,
     deploy_contract,
     emitted,
@@ -32,10 +39,13 @@ from .utils import (
     rpc,
     send_call,
     send_calls,
+    send_set_code_tx,
     send_signed,
     skip_before,
+    trace_tx,
     transfer_call,
     wait_for_block,
+    without_zero_bytes,
 )
 
 pytestmark = pytest.mark.tempo
@@ -228,16 +238,18 @@ class TestUpgrade:
 class TestQuorum:
     """Which approvals the account accepts."""
 
-    async def test_weights_decide_whether_the_owners_signing_suffice(self, w3, chain_id):
-        heavy, light = sorted((new_account(), new_account()), key=lambda owner: int(owner.address, 16))
-        account = await derived(w3, 2, ((heavy, 2), (light, 1)))
+    @pytest.mark.parametrize("heavy_first", [True, False], ids=["heavy-first", "light-first"])
+    async def test_weights_decide_whether_the_owners_signing_suffice(self, w3, chain_id, heavy_first):
+        """Light alone falls short and heavy alone suffices, so heavy with light is one approval too many, in
+        either order (#9229 for light first)."""
+        first, second = sorted((new_account(), new_account()), key=lambda owner: int(owner.address, 16))
+        heavy, light = (first, second) if heavy_first else (second, first)
+        account = await derived(w3, 2, tuple((owner, 2 if owner is heavy else 1) for owner in (first, second)))
         transfer = [transfer_call(new_account().address, 1)]
 
-        with pytest.raises(Web3RPCError, match="invalid transaction signature"):
-            await account.send(w3, chain_id, transfer, signers=[light])
-        # Approvals past the quorum are refused too, and heavy, listed first, reaches it alone.
-        with pytest.raises(Web3RPCError, match="invalid transaction signature"):
-            await account.send(w3, chain_id, transfer)
+        for signers in ([light], [first, second]):
+            with pytest.raises(Web3RPCError, match="invalid transaction signature"):
+                await account.send(w3, chain_id, transfer, signers=signers)
         assert (await account.send(w3, chain_id, transfer, signers=[heavy]))["status"] == 1
 
     async def test_a_derived_account_registers_on_its_first_transaction(self, w3, chain_id):
@@ -269,6 +281,17 @@ class TestQuorum:
         with pytest.raises(Web3RPCError, match="account configuration commitment mismatch"):
             await account.send(w3, chain_id, transfer)
         assert (await after.send(w3, chain_id, transfer))["status"] == 1
+
+    async def test_a_prestate_diff_shows_the_commitment_a_rotation_replaces(self, w3, chain_id):
+        """The commitment lives in the account's extension, a format tag then the hash (tempo#9654)."""
+        root = await funded(w3)
+        account = Multisig.upgraded(root.address, 1, owners(1))
+        await send_call(w3, chain_id, root, CA.fns.upgradeAccount(1, account.abi_owners))
+        rotate, after = account.rotate(1, owners(1))
+        diff_mode = {"tracer": "prestateTracer", "tracerConfig": {"diffMode": True}}
+        diff = await trace_tx(w3, await account.send(w3, chain_id, [rotate]), diff_mode)
+        extensions = [diff[side][root.address.lower()].get("extension") for side in ("pre", "post")]
+        assert extensions == ["0x00" + config.commitment.hex() for config in (account, after)], diff
 
 
 @pytest.mark.usefixtures("t14")
@@ -324,9 +347,197 @@ class TestKeys:
         assert "InvalidSignatureType" in await call_revert(w3, primitive, sender=parent.address)
         assert (await send_call(w3, chain_id, parent, _delegate(upgraded.address)))["status"] == 1
 
+    async def test_a_call_to_the_signing_delegate_pays_warm_access(self, w3, chain_id):
+        """#9404: validation warms the delegate signing as the key."""
+        parent, delegate = await funded(w3), without_zero_bytes(lambda: Multisig.derived(1, owners(1)))
+        await send_call(w3, chain_id, parent, _delegate(delegate.address))
+
+        async def send(calls):
+            tx = await prepare_tx(w3, chain_id, parent, calls)
+            return await send_signed(w3, delegate.sign_as_key(tx, parent.address))
+
+        await assert_second_call_is_warm(send, delegate.address)
+
 
 def _delegate(key_id: str, signature_type: int = CONFIGURABLE_ACCOUNT):
     return KC.fns.authorizeKey(key_id, signature_type, key_restrictions())
+
+
+async def _granting(w3, chain_id: int, root, key_id: str, key_type: int, *, gap: int = 0) -> bytes:
+    """A raw transfer from ``root`` that grants ``key_id`` inline, ``gap`` nonces past ``root``'s next one."""
+    grant = KeyAuthorization(chain_id=chain_id, key_type=key_type, key_id=key_id)
+    signer = Signer(root.key.hex())
+    tx = await prepare_tx(w3, chain_id, root, [transfer_call(new_account().address, 1)])
+    grant_signature = signer.sign(grant.signature_hash()).to_canonical_bytes()
+    tx = tx._replace_fields(nonce=tx.nonce + gap, key_authorization=[grant.to_rlp(), grant_signature])
+    return serialize(sign_transaction(tx, signer))
+
+
+async def _pooled_grant(w3, chain_id: int, root, key_id: str, key_type: int):
+    """The hash of a grant of ``key_id`` that a nonce gap holds in the pool, shown to stay there for 20 blocks."""
+    tx_hash = await w3.eth.send_raw_transaction(await _granting(w3, chain_id, root, key_id, key_type, gap=1))
+    await wait_for_block(w3, await w3.eth.block_number + 20)
+    assert await w3.eth.get_transaction(tx_hash)
+    return tx_hash
+
+
+async def _dropped_after(w3, tx_hash, receipt) -> None:
+    """The pool has dropped ``tx_hash`` within 20 blocks of ``receipt``."""
+    assert receipt["status"] == 1
+    await wait_for_block(w3, receipt["blockNumber"] + 20)
+    with pytest.raises(TransactionNotFound):
+        await w3.eth.get_transaction(tx_hash)
+
+
+@pytest.mark.usefixtures("t14")
+class TestPooledGrants:
+    """A transaction waiting in the pool leaves it once its inline grant can no longer hold (TIP-1111)."""
+
+    async def test_a_primitive_grant_goes_when_its_key_upgrades(self, w3, chain_id):
+        """#9134: from T14 a primitive grant cannot name a configurable account."""
+        root, key = await funded(w3), await funded(w3)
+        pooled = await _pooled_grant(w3, chain_id, root, key.address, SECP256K1)
+        account = Multisig.upgraded(key.address, 1, owners(1))
+        receipt = await send_call(w3, chain_id, key, CA.fns.upgradeAccount(1, account.abi_owners))
+        await _dropped_after(w3, pooled, receipt)
+
+    async def test_a_delegate_grant_goes_when_the_delegate_gets_code(self, w3, chain_id):
+        """#9131: a delegate grant holds only while the delegate has no code, which a 7702 delegation gives it
+        without a keychain event or a commitment change."""
+        root, delegate, sponsor = await funded(w3), new_account(), await funded(w3)
+        pooled = await _pooled_grant(w3, chain_id, root, delegate.address, CONFIGURABLE_ACCOUNT)
+        receipt = await send_set_code_tx(
+            w3,
+            chain_id=chain_id,
+            sponsor=sponsor,
+            authority=delegate,
+            delegate="0x" + "7d" * 20,
+            auth_nonce=0,
+            to=delegate.address,
+            gas=2 * SET_CODE_GAS,  # the sponsor's first transaction also pays for creating its account
+        )
+        assert await w3.eth.get_code(delegate.address)
+        await _dropped_after(w3, pooled, receipt)
+
+
+@pytest.fixture(scope="module")
+def listed():
+    """What ``filtered`` lists: the first owner of ``account``, a configurable account to sign as a key, and a key."""
+    account = Multisig.derived(1, owners(1, 1))
+    owner = account.owners[0][0]
+    return SimpleNamespace(account=account, owner=owner, delegate=Multisig.derived(1, owners(1)), key=new_account())
+
+
+@pytest.fixture(scope="module")
+def filtered(tmp_path_factory, listed):
+    """A dev node whose ``--txpool.filter`` lists ``listed``."""
+    flag = ["--txpool.filter", ",".join(subject.address for subject in (listed.owner, listed.delegate, listed.key))]
+    with running(dev_node(tmp_path_factory.mktemp("filtered"), log_name="filtered.log", extra_args=flag)) as node:
+        yield node
+
+
+class TestPoolFilter:
+    """The pool refuses a transaction naming a listed address in any role it signs or is granted in."""
+
+    @pytest.fixture
+    async def w3(self, filtered):
+        async with rpc(filtered) as client:
+            yield client
+
+    @pytest.fixture
+    def chain_id(self, filtered):
+        return filtered.chain_id
+
+    async def test_a_listed_owner_keeps_its_account_out_without_signing(self, w3, chain_id, listed):
+        """#9132: every owner of the signing configuration counts, not only the derived sender."""
+        await fund(w3, listed.account.address)
+        [(other, _)] = listed.account.owners[1:]
+        with pytest.raises(Web3RPCError, match=f"(?i)address check failed for {listed.owner.address}"):
+            await listed.account.send(w3, chain_id, [transfer_call(new_account().address, 1)], signers=[other])
+
+    async def test_a_listed_account_cannot_sign_as_a_key(self, w3, chain_id, listed):
+        """#9369: the access key counts, here a configurable account acting as one."""
+        parent = await funded(w3)
+        await send_call(w3, chain_id, parent, _delegate(listed.delegate.address))
+        tx = await prepare_tx(w3, chain_id, parent, [transfer_call(new_account().address, 1)])
+        with pytest.raises(Web3RPCError, match=f"(?i)address check failed for {listed.delegate.address}"):
+            await send_signed(w3, listed.delegate.sign_as_key(tx, parent.address))
+
+    async def test_a_grant_cannot_name_a_listed_key(self, w3, chain_id, listed):
+        """#9369: so does the key ID an inline grant names."""
+        grant = await _granting(w3, chain_id, await funded(w3), listed.key.address, SECP256K1)
+        with pytest.raises(Web3RPCError, match=f"(?i)address check failed for {listed.key.address}"):
+            await w3.eth.send_raw_transaction(grant)
+
+
+async def _channel(w3, chain_id: int, payer, operator, signer: str, salt: bytes):
+    """A channel ``payer`` opens, ``signer`` signing its vouchers: its id, descriptor and receipt."""
+    opening = CR.fns.open(new_account().address, operator.address, PATH_USD, 5000, salt, signer)
+    receipt = await send_call(w3, chain_id, payer, opening)
+    [(channel_id, _, payee, *_, expiring, _)] = emitted(receipt, CR, "ChannelOpened")
+    return channel_id, (payer.address, payee, operator.address, PATH_USD, salt, signer, expiring), receipt
+
+
+class TestVouchers:
+    """TIP-1166 (T15): a configurable account signs a channel's vouchers with a ``0x05`` quorum."""
+
+    async def test_a_registered_signer_keeps_the_configuration_it_opened_on(self, w3, chain_id):
+        await skip_before(w3, "T15")
+        root, payer, operator = await funded(w3), await funded(w3), await funded(w3)
+        signer = Multisig.upgraded(root.address, 1, owners(1))
+        await send_call(w3, chain_id, root, CA.fns.upgradeAccount(1, signer.abi_owners))
+        opening = CR.fns.open(new_account().address, operator.address, PATH_USD, 5000, os.urandom(32), signer.address)
+        assert "SaltNotSignerCommitment" in await call_revert(w3, opening, sender=payer.address)
+
+        channel_id, channel, receipt = await _channel(w3, chain_id, payer, operator, signer.address, signer.commitment)
+        recorded = emitted(receipt, CR, "OpeningCommitmentRecorded")
+        assert recorded == [(channel_id, signer.address, signer.commitment)]
+        digest = await CR.fns.getVoucherDigest(channel_id, 2000).call(w3)
+        retired = bytes(root.unsafe_sign_hash(digest).signature)
+        assert not await CR.fns.verifyVoucher(channel, 2000, retired).call(w3)
+        assert await CR.fns.verifyVoucher(channel, 2000, signer.quorum(digest)).call(w3)
+        await send_call(w3, chain_id, operator, CR.fns.settle(channel, 2000, signer.quorum(digest)))
+
+        # The configuration the channel opened on still signs; the next one does not, and the deposit is fixed.
+        rotation, rotated = signer.rotate(1, owners(1))
+        await signer.send(w3, chain_id, [rotation])
+        digest = await CR.fns.getVoucherDigest(channel_id, 3000).call(w3)
+        assert not await CR.fns.verifyVoucher(channel, 3000, rotated.quorum(digest)).call(w3)
+        assert "SignerConfigChanged" in await call_revert(w3, CR.fns.topUp(channel, 10), sender=payer.address)
+        await send_call(w3, chain_id, operator, CR.fns.settle(channel, 3000, signer.quorum(digest)))
+        assert (await CR.fns.getChannelState(channel_id).call(w3))[0] == 3000
+
+    async def test_an_unregistered_signer_signs_with_its_derived_configuration(self, w3, chain_id):
+        await skip_before(w3, "T15")
+        payer, operator = await funded(w3), await funded(w3)
+        signer = Multisig.derived(2, owners(1, 1))
+        channel_id, channel, receipt = await _channel(w3, chain_id, payer, operator, signer.address, bytes(32))
+        assert emitted(receipt, CR, "OpeningCommitmentRecorded") == []
+        digest = await CR.fns.getVoucherDigest(channel_id, 1000).call(w3)
+        [(one_owner, _), _] = signer.owners
+        assert not await CR.fns.verifyVoucher(channel, 1000, signer.quorum(digest, [one_owner])).call(w3)
+        await send_call(w3, chain_id, operator, CR.fns.settle(channel, 1000, signer.quorum(digest)))
+
+        # Registering it fixes the deposit, and its vouchers still settle.
+        await fund(w3, signer.address)
+        await signer.send(w3, chain_id, [transfer_call(new_account().address, 1)])
+        assert "RootKeyRetired" in await call_revert(w3, CR.fns.topUp(channel, 10), sender=payer.address)
+        digest = await CR.fns.getVoucherDigest(channel_id, 2000).call(w3)
+        await send_call(w3, chain_id, operator, CR.fns.settle(channel, 2000, signer.quorum(digest)))
+        assert (await CR.fns.getChannelState(channel_id).call(w3))[0] == 2000
+
+    async def test_before_t15_a_configurable_account_signs_no_voucher(self, held_back):
+        node = held_back("t15_time")
+        async with rpc(node) as w3:
+            root, payer = await funded(w3), await funded(w3)
+            signer = Multisig.upgraded(root.address, 1, owners(1))
+            await send_call(w3, node.chain_id, root, CA.fns.upgradeAccount(1, signer.abi_owners))
+            opening = CR.fns.open(
+                new_account().address, ZERO_ADDRESS, PATH_USD, 5000, signer.commitment, signer.address
+            )
+            assert "RootKeyRetired" in await call_revert(w3, opening, sender=payer.address)
+            channel = (payer.address, root.address, ZERO_ADDRESS, PATH_USD, bytes(32), ZERO_ADDRESS, bytes(32))
+            assert UNKNOWN_FUNCTION in await call_revert(w3, CR.fns.verifyVoucher(channel, 1, b""))
 
 
 class TestBeforeT14:

@@ -10,6 +10,7 @@ from web3.exceptions import Web3RPCError
 
 from .abi import ACCOUNT_KEYCHAIN as KC
 from .utils import (
+    UNKNOWN_FUNCTION,
     build_tempo_tx,
     call_revert,
     funded,
@@ -27,7 +28,6 @@ pytestmark = pytest.mark.tempo
 
 SECP256K1 = 0
 ZERO_WITNESS = bytes(32)
-UNKNOWN_FUNCTION = "0xaa4bc69a"  # UnknownFunctionSelector(bytes4)
 
 
 @pytest.fixture

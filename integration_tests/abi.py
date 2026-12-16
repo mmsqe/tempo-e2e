@@ -14,6 +14,7 @@ from tempo.constants import (
     TIP20_CHANNEL_RESERVE_ADDRESS,
     TIP20_FACTORY_ADDRESS,
     TIP403_REGISTRY_ADDRESS,
+    VALIDATOR_CONFIG_ADDRESS,
     VALIDATOR_CONFIG_V2_ADDRESS,
 )
 from tempo.contracts import ACCOUNT_KEYCHAIN as _ACCOUNT_KEYCHAIN
@@ -191,8 +192,8 @@ RECEIVE_POLICY_GUARD = Contract.from_abi(
     to=RECEIVE_POLICY_GUARD_ADDRESS,
 )
 
-# Validator config precompiles (IValidatorConfig / IValidatorConfigV2); validatorCount is common.
-VALIDATOR_CONFIG = Contract.from_abi(["function validatorCount() view returns (uint64)"])
+# ValidatorConfig V1 (IValidatorConfig); V2 shares its validatorCount selector.
+VALIDATOR_CONFIG = Contract.from_abi(["function validatorCount() view returns (uint64)"], to=VALIDATOR_CONFIG_ADDRESS)
 
 # ValidatorConfig V2 (TIP-1017, 0xCccC…01): append-only validator registry.
 _VALIDATOR_TUPLE = (
@@ -215,6 +216,8 @@ VALIDATOR_CONFIG_V2 = Contract.from_abi(
         f"function validatorByAddress(address validatorAddress) view returns ({_VALIDATOR_TUPLE})",
         f"function validatorByPublicKey(bytes32 publicKey) view returns ({_VALIDATOR_TUPLE})",
         "function transferOwnership(address newOwner)",
+        "function migrateValidator(uint64 idx)",
+        "function initializeIfMigrated()",
     ],
     to=VALIDATOR_CONFIG_V2_ADDRESS,
 )
@@ -336,6 +339,10 @@ TIP20_CHANNEL_RESERVE = Contract.from_abi(
         f"function withdraw({_CR_DESC} descriptor)",
         f"function getChannelState(bytes32 channelId) view returns ({_CR_STATE})",
         "function getVoucherDigest(bytes32 channelId, uint96 cumulativeAmount) view returns (bytes32)",
+        f"function verifyVoucher({_CR_DESC} descriptor, uint96 cumulativeAmount, bytes signature) view returns (bool)",
+        "event ChannelOpened(bytes32 indexed channelId, address indexed payer, address indexed payee, address operator,"
+        " address token, address authorizedSigner, bytes32 salt, bytes32 expiringNonceHash, uint96 deposit)",
+        "event OpeningCommitmentRecorded(bytes32 indexed channelId, address indexed signer, bytes32 commitment)",
     ],
     to=TIP20_CHANNEL_RESERVE_ADDRESS,
 )

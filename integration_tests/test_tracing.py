@@ -3,12 +3,14 @@
 import asyncio
 
 import pytest
+import rlp
 from eth_contract.erc20 import ERC20
 from hexbytes import HexBytes
 
 from .utils import (
     CALL_TRACER,
     DESTRUCT_RUNTIME,
+    PLAIN_CALL_GAS,
     RETURN_42_INIT,
     RETURN_42_RUNTIME,
     SPIN_RUNTIME,
@@ -318,3 +320,13 @@ class TestTraceCall:
         for tracer in (PRESTATE_TRACER, CALL_TRACER):
             resp = await w3.provider.make_request("debug_traceCall", [call, "latest", tracer])
             assert "insufficient" in str(resp.get("error")), resp
+
+
+async def test_a_raw_system_tx_is_not_traced(w3, chain_id, funded_account):
+    """#9521: raw transaction recovery refuses the all-zero signature that marks one."""
+    traced = await sign_type_2(w3, funded_account, funded_account.address, gas=PLAIN_CALL_GAS)
+    assert await rpc_result(w3, "trace_rawTransaction", ["0x" + traced.hex(), ["trace"]])
+    # Legacy, nonce and gas fields zero, EIP-155 v with y-parity 0, r = s = 0.
+    system = rlp.encode([0, 0, 0, bytes(20), 0, b"", chain_id * 2 + 35, 0, 0])
+    resp = await w3.provider.make_request("trace_rawTransaction", ["0x" + system.hex(), ["trace"]])
+    assert resp["error"]["message"] == "invalid transaction signature"

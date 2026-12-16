@@ -123,3 +123,11 @@ async def test_fallback_moves_on_when_pathusd_is_spent_first(w3, chain_id):
     assert (spent["status"], fell_back["status"]) == (1, 1)
     assert await ERC20.fns.balanceOf(payer.address).call(w3, to=PATH_USD) == spend_cap - gas_cost_in_token(spent)
     assert await ERC20.fns.balanceOf(payer.address).call(w3, to=OUSD) == FUNDED_AMOUNT - gas_cost_in_token(fell_back)
+
+
+async def test_a_fee_token_inferred_from_an_uncreated_tip20_is_refused(w3, funded_account):
+    """#9527: the pool refuses it rather than let it fall back to pathUSD."""
+    uncreated = "0x20C0000000000000000000000000000000001234"
+    raw = await sign_type_2(w3, funded_account, uncreated, ERC20.fns.transfer(TARGET, 1).data, gas=PLAIN_CALL_GAS)
+    with pytest.raises(Web3RPCError, match=f"inferred from TIP-20 {uncreated}, which isn't created yet"):
+        await w3.eth.send_raw_transaction(raw)

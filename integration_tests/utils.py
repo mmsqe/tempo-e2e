@@ -41,6 +41,8 @@ ISSUER_ROLE = keccak(text="ISSUER_ROLE")  # TIP-20 mint role
 
 MAX_UINT = 2**256 - 1  # unlimited ERC-20 approval
 ZERO_ADDRESS = "0x" + "00" * 20
+UNKNOWN_FUNCTION = "0xaa4bc69a"  # UnknownFunctionSelector(bytes4)
+COLD_ACCOUNT_ACCESS, WARM_ACCOUNT_ACCESS = 2_600, 100
 # TIP-1009 expiring nonces: the reserved nonce key (uint256 max). A tx on this key
 # must carry nonce=0 and a valid_before within 30s; replay protection is hash-based.
 EXPIRING_NONCE_KEY = 2**256 - 1
@@ -84,6 +86,27 @@ CALL_TRACER = {"tracer": "callTracer"}
 
 def new_account():
     return Account.create()
+
+
+def without_zero_bytes(make):
+    """``make()`` until the address it gives has no zero byte."""
+    while b"\x00" in bytes.fromhex((made := make()).address[2:]):
+        pass
+    return made
+
+
+async def assert_second_call_is_warm(send, target: str) -> None:
+    """In the transaction ``send(calls)`` lands, a second call pays the warm access for ``target`` and the cold one
+    for a fresh address. ``target`` has no zero byte, so both calls cost the same calldata."""
+
+    async def gas(*targets):
+        receipt = await send([{"to": to} for to in targets])
+        assert receipt["status"] == 1
+        return receipt["gasUsed"]
+
+    first, fresh = "0x" + "11" * 20, "0x" + "22" * 20
+    await gas(first)  # keeps one-time costs, such as the sender's first transaction, out of the comparison
+    assert await gas(first, fresh) - await gas(first, target) == COLD_ACCOUNT_ACCESS - WARM_ACCOUNT_ACCESS
 
 
 def mnemonic_account(index: int = 0, phrase: str = DEFAULT_MNEMONIC):
