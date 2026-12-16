@@ -1,7 +1,7 @@
 """From NVNM's N1, FeeManager sets a quarter of every fee aside for devshare and a quarter for buyback, each in
 its own slot, credits the rest to the block's proposer, and closes the validators' payouts. Anyone can have the
 two shares paid to the wallets the genesis config names. From N2 a wallet proposes a successor, which takes
-its place once it accepts."""
+its place once it accepts, and the validators are paid again."""
 
 import json
 import time
@@ -12,10 +12,12 @@ from eth_utils import keccak, to_checksum_address
 from tempo.constants import FEE_MANAGER_ADDRESS, PATH_USD
 
 from .abi import FEE
+from .conftest import supervisord_net
 from .network import (
     ACTIVATION_LEAD,
     default_genesis,
     dev_node,
+    fork_flags,
     patched_node,
     resolve_tempo_bin,
     run_binary,
@@ -30,6 +32,7 @@ from .utils import (
     fund,
     funded,
     latest_timestamp,
+    mnemonic_account,
     new_account,
     rpc,
     send_call,
@@ -223,3 +226,60 @@ async def test_a_fee_wallet_proposes_a_successor_that_accepts_from_n2(tmp_path):
             await wait_for_block(w3, await w3.eth.block_number + 20)  # until the claims persist
 
     execute_again(node, {})
+
+
+@pytest.mark.usefixtures("needs_n2")
+async def test_a_payout_n1_refused_stays_refused_under_n2(tmp_path):
+    """N2 pays validators from its own time on: with N2 moved back over a payout N1 refused, executing the chain
+    again from genesis fails at that block."""
+    opens = int(time.time()) + ACTIVATION_LEAD
+    node = dev_node(tmp_path, fork_times={"n1_time": 0, "n2_time": opens})
+    # A dev node's proposer is address zero, which no payout can pay, so this pays a validator holding nothing.
+    calls = [{"to": FEE_MANAGER_ADDRESS, "data": FEE.fns.distributeFees(new_account().address, PATH_USD).data}]
+    with running(node):
+        async with rpc(node) as w3:
+            payer = await funded(w3)
+            sending = {"chain_id": node.chain_id, "private_key": payer.key.hex(), "calls": calls}
+            refused = await send_calls(w3, **sending)
+            assert refused["status"] == 0
+            assert await latest_timestamp(w3) < opens, "the chain reached N2 first; raise ACTIVATION_LEAD"
+            await wait_for_timestamp(w3, opens)
+            allowed = await send_calls(w3, **sending)
+            assert allowed["status"] == 1
+            await wait_for_block(w3, allowed["blockNumber"] + 20)  # until its block persists
+
+    execute_again(node, {})
+    with pytest.raises(RuntimeError, match=f"Failed to validate block {refused['blockNumber']} "):
+        execute_again(node, {"n2Time": 0})
+
+
+@pytest.fixture
+def n2_net(request, tmp_path_factory, needs_n2):
+    """Validators that start on N1 and cross N2, and when."""
+    # A localnet takes longer than a dev node to finalize its first block.
+    opens = int(time.time()) + 3 * ACTIVATION_LEAD
+    flags = fork_flags({"n1_time": 0, "n2_time": opens})
+    for net in supervisord_net(request, tmp_path_factory.mktemp("n2-net"), 4, patch_genesis_flags=flags):
+        yield net, opens
+
+
+@pytest.mark.consensus
+async def test_n2_pays_a_validator_what_n1_held(n2_net):
+    net, opens = n2_net
+    payer = mnemonic_account(18)
+    async with rpc(net.node_rpc_url("node0")) as w3:
+        _, proposer, fee = await one_fee(w3, payer)
+        assert split(*fee)
+        payout = FEE.fns.distributeFees(proposer, PATH_USD)
+        assert FEES_LOCKED in await call_revert(w3, payout)
+        assert await latest_timestamp(w3) < opens, "the chain reached N2 first; raise the fixture's lead"
+        await wait_for_timestamp(w3, opens)
+
+        n = (await send_call(w3, await w3.eth.chain_id, payer, payout))["blockNumber"]
+        held = await FEE.fns.collectedFees(proposer, PATH_USD).call(w3, block_identifier=n - 1)
+        before, after = [
+            await ERC20.fns.balanceOf(proposer).call(w3, to=PATH_USD, block_identifier=block) for block in (n - 1, n)
+        ]
+        assert after - before == held > 0
+        *_, fee = await one_fee(w3, payer)
+        assert split(*fee)  # N2 still splits a fee
