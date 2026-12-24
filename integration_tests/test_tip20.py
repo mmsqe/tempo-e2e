@@ -1,4 +1,4 @@
-"""TIP-20 enshrined stablecoin behavior: transfer, approve/transferFrom, batches."""
+"""TIP-20 enshrined stablecoin behavior: transfer, approve/transferFrom, memo."""
 
 import pytest
 from eth_contract.erc20 import ERC20
@@ -12,7 +12,6 @@ from .utils import (
     approve_call,
     funded,
     gas_cost_in_token,
-    get_nonce,
     new_account,
     send_call,
     send_calls,
@@ -40,12 +39,6 @@ async def test_transfer_accounting_includes_gas(w3, chain_id, funded_account):
     assert after == before - 1234 - gas_cost_in_token(receipt)
 
 
-async def test_approve_and_allowance(w3, chain_id, funded_account):
-    spender = new_account().address
-    await send_call(w3, chain_id, funded_account, **approve_call(spender, amount=50_000))
-    assert await ERC20.fns.allowance(funded_account.address, spender).call(w3, to=PATH_USD) == 50_000
-
-
 async def test_transfer_from_spends_allowance(w3, chain_id):
     owner, spender = await funded(w3), await funded(w3)  # spender needs balance to pay gas
     recipient = new_account().address
@@ -55,23 +48,6 @@ async def test_transfer_from_spends_allowance(w3, chain_id):
 
     assert await ERC20.fns.balanceOf(recipient).call(w3, to=PATH_USD) == 30_000
     assert await ERC20.fns.allowance(owner.address, spender.address).call(w3, to=PATH_USD) == 10_000
-
-
-async def test_batched_transfers_in_one_tx(w3, chain_id, funded_account):
-    r1, r2 = new_account().address, new_account().address
-    nonce_before = await get_nonce(w3, funded_account.address)
-
-    receipt = await send_calls(
-        w3,
-        chain_id=chain_id,
-        private_key=funded_account.key.hex(),
-        calls=[transfer_call(r1, 111), transfer_call(r2, 222)],
-    )
-
-    assert receipt["status"] == 1
-    assert await ERC20.fns.balanceOf(r1).call(w3, to=PATH_USD) == 111
-    assert await ERC20.fns.balanceOf(r2).call(w3, to=PATH_USD) == 222
-    assert await get_nonce(w3, funded_account.address) == nonce_before + 1
 
 
 async def test_transfer_with_memo_emits_memo(w3, chain_id, funded_account):

@@ -87,4 +87,4 @@ jobs:
       # The dev-node tests only; the consensus localnet needs a multi-validator cluster
       # this job does not stand up (run those locally).
       - name: Test
-        run: uv run --all-extras pytest -m "not consensus"
+        run: uv run --all-extras pytest -m "not consensus" -n auto

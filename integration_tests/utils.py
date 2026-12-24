@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import logging
 import os
 import shutil
@@ -22,7 +23,7 @@ from web3 import AsyncWeb3, Web3
 from web3.middleware import ExtraDataToPOAMiddleware
 
 from .abi import FEE, NONCE, TIP20, TIP20_FACTORY, TIP20_ROLES, TIP403
-from .network import FAUCET_PRIVATE_KEY
+from .network import FAUCET_PRIVATE_KEY, ExternalNode
 
 # Every tempo tx the suite sends, at `--log-cli-level=INFO`: on a shared network the hash is
 # what ties a failure to a block an explorer can show.
@@ -425,7 +426,7 @@ async def skip_before(w3: AsyncWeb3, fork: str) -> None:
         pytest.skip(f"the node under test is older than {fork}")
 
 
-async def wait_for_block(w3: AsyncWeb3, number: int, *, timeout: float = 300.0, poll: float = 0.5) -> int:
+async def wait_for_block(w3: AsyncWeb3, number: int, *, timeout: float = 300.0, poll: float = 0.1) -> int:
     deadline = asyncio.get_running_loop().time() + timeout
     while (height := await w3.eth.block_number) < number:
         if asyncio.get_running_loop().time() > deadline:
@@ -434,7 +435,7 @@ async def wait_for_block(w3: AsyncWeb3, number: int, *, timeout: float = 300.0, 
     return height
 
 
-async def wait_for_timestamp(w3: AsyncWeb3, timestamp: int, *, timeout: float = 120.0, poll: float = 0.5) -> None:
+async def wait_for_timestamp(w3: AsyncWeb3, timestamp: int, *, timeout: float = 120.0, poll: float = 0.1) -> None:
     """Wait for a block at or past ``timestamp``."""
     deadline = asyncio.get_running_loop().time() + timeout
     while await latest_timestamp(w3) < timestamp:
@@ -453,7 +454,7 @@ def poll_height(rpc_url: str) -> int:
 def wait_height(rpc_url: str, target: int, timeout: float = 90.0) -> int:
     deadline = time.time() + timeout
     while poll_height(rpc_url) < target and time.time() < deadline:
-        time.sleep(1.0)
+        time.sleep(0.1)
     return poll_height(rpc_url)
 
 
@@ -618,6 +619,10 @@ async def rpc(node):
     client = AsyncWeb3(AsyncWeb3.AsyncHTTPProvider(getattr(node, "rpc_url", node)))
     # A consensus node's headers carry DKG payloads in extraData, past web3.py's 32-byte cap.
     client.middleware_onion.inject(ExtraDataToPOAMiddleware, layer=0)
+    if not isinstance(node, ExternalNode):
+        # web3 asks for a receipt every 100 ms, two of a dev node's blocks; our own node can be asked more often.
+        wait = client.eth.wait_for_transaction_receipt
+        client.eth.wait_for_transaction_receipt = functools.partial(wait, poll_latency=0.01)
     try:
         yield client
     finally:

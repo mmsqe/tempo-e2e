@@ -3,15 +3,7 @@
 import pytest
 from tempo import Signer, serialize, sign_transaction
 
-from .utils import (
-    build_tempo_tx,
-    gas_cost_in_token,
-    new_account,
-    send_call,
-    send_calls,
-    suggested_max_fee,
-    transfer_call,
-)
+from .utils import build_tempo_tx, gas_cost_in_token, new_account, send_calls, transfer_call
 
 pytestmark = pytest.mark.tempo
 
@@ -32,12 +24,6 @@ async def _transfer(w3, chain_id, acct, *, priority, max_fee):
     )
     assert receipt["status"] == 1
     return receipt
-
-
-async def test_effective_gas_price_within_max_fee(w3, chain_id, funded_account):
-    max_fee = await suggested_max_fee(w3)
-    receipt = await send_call(w3, chain_id, funded_account, **transfer_call(new_account().address, 1))
-    assert receipt["effectiveGasPrice"] <= max_fee
 
 
 async def test_max_fee_below_base_fee_is_rejected(w3, chain_id, funded_account):

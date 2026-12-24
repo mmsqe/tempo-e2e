@@ -1,8 +1,6 @@
 """TIP-1049 admin keys and TIP-1053 authorization witnesses on AccountKeychain (T6/T5). T14 stops
 making admin keys (TIP-1137), so the tests run on a node short of it."""
 
-import time
-
 import pytest
 from eth_contract.erc20 import ERC20
 from tempo import Signer
@@ -11,14 +9,14 @@ from tempo.keychain import TokenLimit, sign_tx_access_key, sign_tx_registered_ke
 from web3.exceptions import Web3RPCError
 
 from .abi import ACCOUNT_KEYCHAIN as KC
-from .network import ACTIVATION_LEAD, dev_node, fork_schedule, running, xtask_forks
+from .network import activate, dev_node, fork_schedule, running, xtask_forks
 from .utils import (
+    FAR_FUTURE,
     UNKNOWN_FUNCTION,
     build_tempo_tx,
     call_revert,
     funded,
     key_restrictions,
-    latest_timestamp,
     new_account,
     prepare_tx,
     rpc,
@@ -26,7 +24,6 @@ from .utils import (
     send_signed,
     skip_before,
     transfer_call,
-    wait_for_timestamp,
 )
 
 pytestmark = pytest.mark.tempo
@@ -99,22 +96,13 @@ async def test_non_admin_key_cannot_authorize_admin_key(w3, chain_id):
     assert not await KC.fns.isAdminKey(root.address, k3).call(w3)
 
 
-async def test_admin_authorizes_non_admin_key(w3, chain_id):
-    root, k2 = await funded(w3), new_account().address
-    restrictions = key_restrictions()  # permissive non-admin key: never expires, allows any call
-    await send_call(w3, chain_id, root, KC.fns.authorizeKey(k2, SECP256K1, restrictions))
-    assert not await KC.fns.isAdminKey(root.address, k2).call(w3)  # active, but not an admin key
-    # re-authorizing the same key confirms it is registered
-    dup = KC.fns.authorizeKey(k2, SECP256K1, restrictions)
-    assert "KeyAlreadyExists" in await call_revert(w3, dup, sender=root.address)
-
-
 async def test_registered_non_admin_key_signs_a_transfer(w3, chain_id):
     root, k2 = await funded(w3), new_account()
     recipient = new_account().address
-    restrictions = key_restrictions()  # permissive non-admin key (allowAnyCalls)
-    await send_call(w3, chain_id, root, KC.fns.authorizeKey(k2.address, SECP256K1, restrictions))
+    authorize = KC.fns.authorizeKey(k2.address, SECP256K1, key_restrictions())  # never expires, allows any call
+    await send_call(w3, chain_id, root, authorize)
     assert not await KC.fns.isAdminKey(root.address, k2.address).call(w3)  # a plain access key
+    assert "KeyAlreadyExists" in await call_revert(w3, authorize, sender=root.address)
 
     # a bare keychain signature with no inline auth: the node finds k2 in root's keychain
     tx = await prepare_tx(w3, chain_id, root, [transfer_call(recipient, 1234)])
@@ -227,14 +215,13 @@ async def test_from_t16_no_account_signs_through_a_self_grant(tmp_path):
     """TIP-1209: one made before T16 stops signing and stays revocable, and a new one is refused."""
     if "t16_time" not in xtask_forks():
         pytest.skip("tempo-xtask cannot schedule t16_time")
-    opens = int(time.time()) + ACTIVATION_LEAD
-    with running(dev_node(tmp_path, fork_times=fork_schedule("t16_time", opens))) as node:
+    held = fork_schedule("t16_time", FAR_FUTURE)
+    with running(dev_node(tmp_path, fork_times=held)) as node:
         async with rpc(node) as w3:
             root, other = await funded(w3), await funded(w3)
             await send_call(w3, node.chain_id, root, KC.fns.authorizeKey(root.address, SECP256K1, key_restrictions()))
             assert (await _key_transfers(w3, node.chain_id, root, root, 1))["status"] == 1
-            assert await latest_timestamp(w3) < opens, "the chain reached T16 first; raise ACTIVATION_LEAD"
-            await wait_for_timestamp(w3, opens)
+            activate(node, *held)
 
             tx = await prepare_tx(w3, node.chain_id, root, [transfer_call(new_account().address, 1)])
             with pytest.raises(Web3RPCError, match="InvalidKeyId"):

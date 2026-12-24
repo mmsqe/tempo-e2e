@@ -107,8 +107,8 @@ async def test_periodic_limit_resets_each_window(w3, chain_id):
     await fund_token(w3, chain_id=chain_id, to=root.address, token=ALPHA_USD, amount=1_000_000)
     recipient = new_account().address
 
-    # register the key on-chain: 5000 ALPHA per 5-second window (PATH ample, for gas)
-    limits = [(ALPHA_USD, 5000, 5), (PATH_USD, 10**12, 0)]
+    # register the key on-chain: 5000 ALPHA per 3-second window (PATH ample, for gas)
+    limits = [(ALPHA_USD, 5000, 3), (PATH_USD, 10**12, 0)]
     restrictions = key_restrictions(enforce_limits=True, limits=limits)
     await send_call(w3, chain_id, root, KC.fns.authorizeKey(key.address, 0, restrictions))
 

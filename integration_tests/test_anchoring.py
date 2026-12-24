@@ -253,12 +253,8 @@ class TestWrites:
 class TestGas:
     """What the node charges: forge prices its own VM, and an estimate is not a receipt."""
 
-    async def test_an_estimate_covers_the_write(self, w3, funded_account):
-        write = ANCHORING.fns.addRegistry("estimate", "covers the receipt", "{}")
-        await send_type_2(w3, funded_account, write)  # at the estimate, which must not run out
-
     async def test_every_write_costs_more_than_its_calldata(self, w3, chain_id, funded_account):
-        """Each method runs: one that did nothing would stop at the intrinsic cost."""
+        """Each method runs, at its estimate: one that did nothing would stop at the intrinsic cost."""
         editor = new_account().address
         registry_id = await new_registry(w3, chain_id, funded_account, name="gas-matrix")
         await send_call(w3, chain_id, funded_account, add_record(registry_id, "sha:gas"))

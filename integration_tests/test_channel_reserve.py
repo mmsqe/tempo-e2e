@@ -56,23 +56,6 @@ async def test_open_locks_payer_deposit(w3, chain_id):
     assert await ERC20.fns.balanceOf(payer.address).call(w3, to=PATH_USD) <= before - 5000
 
 
-async def test_settle_pays_payee_via_voucher(w3, chain_id):
-    payer, payee = await funded(w3), new_account()
-    operator = await funded(w3)  # operator relays settle and pays its gas
-    channel_id, descriptor = await _open(
-        w3, chain_id, payer, payee=payee.address, operator=operator.address, deposit=10000
-    )
-
-    amount = 2000
-    sig = await _voucher(w3, channel_id, amount, payer)
-    before = await ERC20.fns.balanceOf(payee.address).call(w3, to=PATH_USD)
-    await send_call(w3, chain_id, operator, CR.fns.settle(descriptor, amount, sig))
-
-    assert await CR.fns.getChannelState(channel_id).call(w3) == (amount, 10000, 0)
-    # payee paid no gas, so it receives exactly the cumulative voucher amount
-    assert await ERC20.fns.balanceOf(payee.address).call(w3, to=PATH_USD) == before + amount
-
-
 async def test_settle_rejects_unauthorized_submitter(w3, chain_id):
     payer, stranger = await funded(w3), await funded(w3)
     channel_id, descriptor = await _open(w3, chain_id, payer, payee=new_account().address, deposit=4000)
@@ -94,7 +77,7 @@ async def test_topup_and_request_close(w3, chain_id):
 
 
 async def test_partial_settle_is_monotonic(w3, chain_id):
-    payer, operator, payee = await funded(w3), await funded(w3), new_account()
+    payer, operator, payee = await funded(w3), await funded(w3), new_account()  # the operator relays and pays gas
     channel_id, descriptor = await _open(
         w3, chain_id, payer, payee=payee.address, operator=operator.address, deposit=5000
     )
@@ -105,7 +88,8 @@ async def test_partial_settle_is_monotonic(w3, chain_id):
 
     before = await ERC20.fns.balanceOf(payee.address).call(w3, to=PATH_USD)
     await settle(1000)
-    assert (await CR.fns.getChannelState(channel_id).call(w3))[0] == 1000
+    assert await CR.fns.getChannelState(channel_id).call(w3) == (1000, 5000, 0)
+    # the payee paid no gas, so it receives exactly the cumulative voucher amount
     assert await ERC20.fns.balanceOf(payee.address).call(w3, to=PATH_USD) == before + 1000
     await settle(2500)  # cumulative advances; payee receives only the 1500 delta
     assert (await CR.fns.getChannelState(channel_id).call(w3))[0] == 2500

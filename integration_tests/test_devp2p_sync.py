@@ -4,7 +4,7 @@ a follower whose upstream RPC is gone keeps up from its peers, backlog included.
 import pytest
 
 from .conftest import supervisord_net
-from .network import DEAD_UPSTREAM, FollowerNode, resolve_tempo_bin, run_binary, running, validator_peers
+from .network import DEAD_UPSTREAM, FollowerNode, node_help, running, validator_peers
 from .utils import poll_height, wait_height
 
 pytestmark = [pytest.mark.tempo, pytest.mark.consensus, pytest.mark.slow]
@@ -18,7 +18,7 @@ def gossip_net(request, tmp_path_factory):
     """Four validators gossiping their finalizations."""
     if not request.config.getoption("--consensus"):
         pytest.skip("consensus localnet not requested (pass --consensus)")
-    if GOSSIP not in run_binary(resolve_tempo_bin(), "node", "--help").stdout:
+    if GOSSIP not in node_help():
         pytest.skip(f"this tempo has no {GOSSIP}")
     yield from supervisord_net(request, tmp_path_factory.mktemp("gossip-net"), VALIDATORS, patch_node_flags=[GOSSIP])
 

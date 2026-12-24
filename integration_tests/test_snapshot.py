@@ -20,6 +20,9 @@ from .utils import poll_height
 
 pytestmark = [pytest.mark.tempo, pytest.mark.slow]
 
+# The archive packs the database file whole, and reth's default growth step makes that 4 GB, nearly all empty.
+SMALL_DB = ["--db.growth-step", "16MB"]
+
 
 def _snapshot(datadir: Path, archives: Path, chain_id: int, *args: str) -> dict:
     """Archive a stopped node's datadir; return the manifest."""
@@ -58,7 +61,7 @@ def _download(archives: Path, datadir: Path, genesis: Path, *args: str) -> None:
 
 def test_a_dev_node_cannot_be_archived(tmp_path):
     """Not with ``--skip-consensus`` either, which is ignored now."""
-    node = dev_node(tmp_path)
+    node = dev_node(tmp_path, extra_args=SMALL_DB)
     with running(node, want_block=3):
         pass
 
@@ -81,6 +84,7 @@ def test_a_restored_follower_resumes_from_the_snapshot_anchor(consensus_net, tmp
             datadir=tmp_path / name,
             log_path=tmp_path / f"{name}.log",
             genesis=genesis,
+            extra_args=SMALL_DB,
         )
 
     source = follower("source")

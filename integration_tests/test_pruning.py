@@ -4,14 +4,15 @@ validators, which stay inside those presets' windows (10,064 and 64,864 blocks).
 import pytest
 
 from .conftest import supervisord_net
-from .network import DEAD_UPSTREAM, FollowerNode, dev_node, running, validator_peers
+from .network import DEAD_UPSTREAM, PERSISTENCE_THRESHOLD, FollowerNode, dev_node, running, validator_peers
 from .utils import funded, new_account, poll_height, rpc, rpc_result, send_call, transfer_call, wait_height
 
 pytestmark = pytest.mark.slow
 
 PRUNE = ["--prune.receipts.distance", "64", "--prune.transaction-lookup.distance", "64"]
 # Receipts live in static files, which pruning deletes whole; small files let a short chain lose some.
-SMALL_FILES = ["--static-files.blocks-per-file.receipts", "32"]
+# The pruner runs as blocks are saved, here as often as reth's default saves them.
+SMALL_FILES = ["--static-files.blocks-per-file.receipts", "32", PERSISTENCE_THRESHOLD, "25"]
 # The window, a whole file, and the blocks a save batches before the pruner runs.
 PAST_WINDOW = 200
 
@@ -40,13 +41,14 @@ class TestPrunedRpc:
                 signer = await funded(w3)
                 old, block = await _transfer(w3, signer)
                 wait_height(node.rpc_url, block + PAST_WINDOW)
-                recent, _ = await _transfer(w3, signer)
         # Restarted, so the RPC's caches don't answer what the disk no longer has.
         with running(node):
             async with rpc(node) as w3:
                 await _assert_forgotten(w3, old, block)
                 # Bodies aren't pruned.
                 assert (await rpc_result(w3, "eth_getBlockByNumber", [hex(block), False]))["transactions"] == [old]
+                # Sent now: one from before the restart could leave the window while the node comes back.
+                recent, _ = await _transfer(w3, signer)
                 assert (await rpc_result(w3, "eth_getTransactionReceipt", [recent]))["status"] == "0x1"
 
     async def test_can_be_switched_on_for_an_archive_datadir(self, tmp_path):

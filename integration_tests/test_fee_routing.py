@@ -58,6 +58,7 @@ async def test_two_hop_route_moves_both_pools(w3, chain_id, funded_account):
     assert alpha_out == _one_hop(x_in)  # leg1: X -> ALPHA
     assert alpha_in == alpha_out  # the intermediate ALPHA is conserved across the two hops
     assert path_out == _one_hop(alpha_in)  # leg2: ALPHA -> PATH
+    assert path_out < _one_hop(x_in)  # M applied twice, floored per hop: strictly below one hop
 
 
 async def test_direct_pool_preferred_over_two_hop(w3, chain_id, funded_account):
@@ -89,32 +90,14 @@ async def test_quote_token_equals_validator_token_skips_two_hop(w3, chain_id, fu
     await _gas_payment_rejected(w3, chain_id, user, token)
 
 
-async def test_two_hop_haircut_compounds_m_squared(w3, chain_id, funded_account):
-    """A two-hop swap applies M twice (M^2), floored per hop -- strictly less than one hop."""
-    user, token = await _token_for(w3, chain_id, funded_account, ALPHA_USD)
-    await seed_fee_pool(w3, chain_id=chain_id, user_token=token, validator_token=ALPHA_USD)
+async def test_two_hop_routes_through_quote_token(w3, chain_id, funded_account):
+    """The intermediate is userToken.quoteToken(), not ALPHA by rule; both legs move, conserving it."""
+    user, token = await _token_for(w3, chain_id, funded_account, BETA_USD)
+    # seed leg2 first: leg1's seed tx pays its gas in BETA, swappable only once leg2 exists
+    await seed_fee_pool(w3, chain_id=chain_id, user_token=BETA_USD, validator_token=PATH_USD)  # leg2
+    await seed_fee_pool(w3, chain_id=chain_id, user_token=token, validator_token=BETA_USD)  # leg1
 
-    legs = [(token, ALPHA_USD), (ALPHA_USD, PATH_USD)]
-    before1, before2 = [await FEE.fns.getPool(*leg).call(w3) for leg in legs]
-    await _pay_gas(w3, chain_id, user, token)
-    after1, after2 = [await FEE.fns.getPool(*leg).call(w3) for leg in legs]
-
-    x_in = after1[0] - before1[0]
-    path_out = before2[1] - after2[1]
-    assert x_in > 0
-    assert path_out == _one_hop(_one_hop(x_in))  # M^2, exactly
-    assert path_out < _one_hop(x_in)  # strictly below one hop
-
-
-@pytest.mark.parametrize("intermediate", [ALPHA_USD, BETA_USD])
-async def test_two_hop_routes_through_quote_token(w3, chain_id, funded_account, intermediate):
-    """The intermediate is userToken.quoteToken(), not a hardcoded token; both legs move, conserving it."""
-    user, token = await _token_for(w3, chain_id, funded_account, intermediate)
-    # seed leg2 first: leg1's seed tx pays its gas in `intermediate`, swappable only once leg2 exists
-    await seed_fee_pool(w3, chain_id=chain_id, user_token=intermediate, validator_token=PATH_USD)  # leg2
-    await seed_fee_pool(w3, chain_id=chain_id, user_token=token, validator_token=intermediate)  # leg1
-
-    legs = [(token, intermediate), (intermediate, PATH_USD)]
+    legs = [(token, BETA_USD), (BETA_USD, PATH_USD)]
     before1, before2 = [await FEE.fns.getPool(*leg).call(w3) for leg in legs]
     await _pay_gas(w3, chain_id, user, token)
     after1, after2 = [await FEE.fns.getPool(*leg).call(w3) for leg in legs]

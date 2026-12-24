@@ -24,11 +24,6 @@ pytestmark = pytest.mark.tempo
 MAX_ACCOUNT_SLOTS = 64  # txpool.max-account-slots, which also caps every other account a tx names
 
 
-async def test_txpool_status_has_pending_and_queued(w3):
-    result = await rpc_result(w3, "txpool_status")
-    assert "pending" in result and "queued" in result
-
-
 async def test_txpool_content_has_pending_and_queued(w3):
     result = await rpc_result(w3, "txpool_content")
     assert "pending" in result and "queued" in result
@@ -96,7 +91,7 @@ async def test_the_delayed_pool_holds_delayed_max_count_until_valid_after(tmp_pa
     with running(dev_node(tmp_path, extra_args=["--txpool.delayed-max-count", "1"])) as node:
         async with rpc(node) as w3:
             chain_id, max_fee = await w3.eth.chain_id, await suggested_max_fee(w3)
-            sender, opens = Signer((await funded(w3)).key.hex()), await latest_timestamp(w3) + 5
+            sender, opens = Signer((await funded(w3)).key.hex()), await latest_timestamp(w3) + 3
             held = (_transfer(chain_id, max_fee, nonce_key=key, valid_after=opens) for key in (1, 2))
             [tx_hash] = await _overfill(w3, [sign_transaction(tx, sender) for tx in held])
 

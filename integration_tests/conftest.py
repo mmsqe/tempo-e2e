@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -14,7 +15,7 @@ import pytest
 import yaml
 from tempo.devnet.cli import init as devnet_init
 from tempo.devnet.cluster import ClusterCLI
-from tempo.devnet.ports import find_free_base_ports
+from tempo.devnet.ports import PORTS_PER_NODE
 from tempo.devnet.supervisor import SUPERVISOR_CONFIG_FILE
 from web3 import Web3
 
@@ -53,8 +54,22 @@ def pytest_configure(config):
         os.environ["TEMPO_BIN"] = config.getoption("--tempo-bin")
 
 
+# Session fixtures too costly to start on every worker.
+SHARED = ("consensus_net", "two_network_net", "tidx", "held_back")
+
+
+def _worker_group(item) -> str | None:
+    """The tests ``item`` shares a worker with under ``-n``: the users of its ``SHARED`` fixture, else its module
+    when a fixture there outlives a test. Without either it runs wherever a worker is free."""
+    if shared := next((name for name in SHARED if name in item.fixturenames), None):
+        return shared
+    scopes = {defs[-1].scope for defs in item._fixtureinfo.name2fixturedefs.values() if defs}
+    return item.module.__name__.rpartition(".")[2] if scopes & {"class", "module", "package"} else None
+
+
+@pytest.hookimpl(tryfirst=True)  # xdist reads the groups in its own hook
 def pytest_collection_modifyitems(config, items):
-    """Skip tests whose required capabilities the active backend lacks."""
+    """Skip tests whose required capabilities the active backend lacks, and group them for ``-n``."""
     caps = get_driver(config.getoption("--backend")).capabilities()
     # Orthogonal to --tidx: a second index alongside the node does not make the node's
     # own handlers answer, so the differential tests need both flags.
@@ -68,6 +83,8 @@ def pytest_collection_modifyitems(config, items):
             item.add_marker(
                 pytest.mark.skip(reason=f"backend {config.getoption('--backend')!r} lacks {sorted(missing)}")
             )
+        if group := _worker_group(item):
+            item.add_marker(pytest.mark.xdist_group(group))
 
 
 @pytest.fixture(scope="session")
@@ -282,6 +299,22 @@ def _run_devnet_init(base, config: dict, *, gen_compose_file: bool):
     return data_dir
 
 
+def _free_base_ports(count: int) -> list[int]:
+    """``count`` free base ports, ten apart, from this worker's own range: workers that ask the kernel for one at
+    the same moment get neighbours, and a localnet takes ``PORTS_PER_NODE`` from each base port on."""
+
+    def free(port: int) -> bool:
+        with socket.socket() as s:
+            return s.connect_ex(("127.0.0.1", port)) != 0
+
+    start = 20_000 + 500 * int(os.environ.get("PYTEST_XDIST_WORKER", "gw0")[2:])
+    for first in range(start, start + 500 - 10 * count, 10):
+        bases = [first + 10 * i for i in range(count)]
+        if all(free(base + offset) for base in bases for offset in range(PORTS_PER_NODE)):
+            return bases
+    raise RuntimeError(f"no {count} free base ports from {start} on")
+
+
 def _devnet_config(ports: list[int], *, docker: dict | None = None, **extra) -> dict:
     """A ``tempo-devnet`` config with a validator per free base port, in ``docker`` or on the host without IPC."""
     config = {
@@ -310,45 +343,34 @@ def consensus_net(request, tmp_path_factory):
         _skip_unless_docker_image(request)
 
     base = tmp_path_factory.mktemp("consensus-docker" if docker else "consensus")
-    ports = find_free_base_ports(request.config.getoption("--consensus-validators"))
-    image = {"image": request.config.getoption("--tempo-image"), "network": "tempo-devnet"} if docker else None
-    config = _devnet_config(ports, docker=image, accounts=200, epoch_length=100)
-    data_dir = _run_devnet_init(base, config, gen_compose_file=docker)
-
-    if docker:
-        yield from _serve_docker_cluster(
-            request, base, data_dir, _wait_for_finalization, label="docker consensus localnet"
-        )
-    else:
-        yield from _consensus_net_supervisord(request, base, data_dir)
+    validators = request.config.getoption("--consensus-validators")
+    if not docker:
+        yield from supervisord_net(request, base, validators, accounts=200, epoch_length=100)
+        return
+    image = {"image": request.config.getoption("--tempo-image"), "network": "tempo-devnet"}
+    config = _devnet_config(_free_base_ports(validators), docker=image, accounts=200, epoch_length=100)
+    data_dir = _run_devnet_init(base, config, gen_compose_file=True)
+    yield from _serve_docker_cluster(request, base, data_dir, _wait_for_finalization, label="docker consensus localnet")
 
 
 def supervisord_net(request, base, validators: int, *, accounts: int = 20, **extra):
-    """A module's own ``validators``-node localnet under supervisord; skips without ``--consensus``."""
+    """A ``validators``-node localnet under supervisord; skips without ``--consensus``."""
     if not request.config.getoption("--consensus"):
         pytest.skip("consensus localnet not requested (pass --consensus)")
-    ports = find_free_base_ports(validators)
-    config = _devnet_config(ports, accounts=accounts, **extra)
-    yield from _consensus_net_supervisord(request, base, _run_devnet_init(base, config, gen_compose_file=False))
-
-
-def _consensus_net_supervisord(request, base, data_dir):
-    cluster = ClusterCLI(data_dir)
-    proc: subprocess.Popen | None = None
+    cluster, proc = None, None
     try:
-        last_err: Exception | None = None
-        for _ in range(5):  # retry: a freshly-picked port can be grabbed before launch
+        for attempts_left in reversed(range(5)):  # on fresh ports: another process can take one before launch
+            config = _devnet_config(_free_base_ports(validators), accounts=accounts, **extra)
+            cluster = ClusterCLI(_run_devnet_init(base, config, gen_compose_file=False))
             try:
                 proc = _start_supervisord(cluster)
                 _wait_all_running(cluster)
                 _wait_for_finalization(cluster)
                 break
-            except (RuntimeError, TimeoutError) as e:
-                last_err = e
+            except (RuntimeError, TimeoutError):
                 _shutdown(cluster, proc)
-                time.sleep(5)
-        else:
-            raise last_err
+                if not attempts_left:
+                    raise
         yield cluster
     finally:
         _shutdown(cluster, proc)
@@ -423,7 +445,7 @@ def _init_two_network_devnet(request, base):
     n = request.config.getoption("--consensus-validators")
     # n validator port-blocks + 3 more for the follower, proxy, and public node
     # host-published ports (each service needs a full 6-port block).
-    ports = find_free_base_ports(n + 3)
+    ports = _free_base_ports(n + 3)
     val_ports, follow_port, proxy_port, public_port = ports[:n], ports[n], ports[n + 1], ports[n + 2]
     config = _devnet_config(
         val_ports,

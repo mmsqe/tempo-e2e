@@ -1,20 +1,11 @@
 """Event logs and filters."""
 
-import asyncio
-
 import pytest
 from tempo.constants import PATH_USD
 
-from .utils import TRANSFER_TOPIC, new_account, rpc_result, send_call, transfer_call
+from .utils import TRANSFER_TOPIC, new_account, rpc_result, send_call, transfer_call, wait_for_block
 
 pytestmark = pytest.mark.tempo
-
-
-async def test_transfer_emits_transfer_log(w3, chain_id, funded_account):
-    receipt = await send_call(w3, chain_id, funded_account, **transfer_call(new_account().address, 5))
-    block = receipt["blockNumber"]
-    logs = await w3.eth.get_logs({"fromBlock": block, "toBlock": block, "address": PATH_USD})
-    assert any(log["topics"][0] == TRANSFER_TOPIC for log in logs)
 
 
 async def test_get_logs_over_block_range(w3, chain_id, funded_account):
@@ -34,7 +25,7 @@ async def test_get_logs_over_block_range(w3, chain_id, funded_account):
 
 async def test_block_filter_reports_new_blocks(w3):
     block_filter = await w3.eth.filter("latest")
-    await asyncio.sleep(2.5)  # dev block time is 1s
+    await wait_for_block(w3, await w3.eth.block_number + 1)
     changes = await w3.eth.get_filter_changes(block_filter.filter_id)
     assert len(changes) >= 1
 

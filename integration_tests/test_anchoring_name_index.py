@@ -7,7 +7,7 @@ import time
 import pytest
 
 from .abi import ANCHORING
-from .anchoring import GO_TIME, Page, anchoring_node, bech32, new_registry, registries, registries_by_name
+from .anchoring import GO_TIME, NAME_INDEX, Page, anchoring_node, bech32, new_registry, registries, registries_by_name
 from .utils import call_revert, emitted, rpc_result, send_call
 
 pytestmark = [pytest.mark.tempo, pytest.mark.anchoring]
@@ -17,7 +17,7 @@ pytestmark = [pytest.mark.tempo, pytest.mark.anchoring]
 def tempo(tmp_path_factory):
     """This module's node, in place of the session's: only it runs the index."""
     # Its own name, so pytest's `anchoringcurrent` link stays test_anchoring.py's node.
-    with anchoring_node(tmp_path_factory.mktemp("anchoring-name-index"), extra_args=["--anchoring.name-index"]) as node:
+    with anchoring_node(tmp_path_factory.mktemp("anchoring-name-index"), **NAME_INDEX) as node:
         yield node
 
 

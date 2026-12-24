@@ -35,32 +35,20 @@ async def _ensure_master(w3, chain_id):
         await send_call(w3, chain_id, MASTER, REG.fns.registerVirtualMaster(SALT))
 
 
-async def test_deposit_to_virtual_forwards_to_master(w3, chain_id):
+async def test_deposits_to_every_usertag_forward_to_master(w3, chain_id):
     await _ensure_master(w3, chain_id)
     assert (await REG.fns.getMaster(MASTER_ID).call(w3)).lower() == MASTER.address.lower()
 
-    virtual = _virtual()
-    assert await REG.fns.isVirtualAddress(virtual).call(w3)
-    assert (await REG.fns.resolveVirtualAddress(virtual).call(w3)).lower() == MASTER.address.lower()
-
     funder = await funded(w3)
     before = await ERC20.fns.balanceOf(MASTER.address).call(w3, to=PATH_USD)
-    await send_call(w3, chain_id, funder, PATH_USD, ERC20.fns.transfer(virtual, 4000).data)
-    # the deposit lands on the master; the virtual address itself never holds a balance
-    assert await ERC20.fns.balanceOf(MASTER.address).call(w3, to=PATH_USD) == before + 4000
-    assert await ERC20.fns.balanceOf(virtual).call(w3, to=PATH_USD) == 0
-
-
-async def test_multiple_usertags_forward_to_master(w3, chain_id):
-    await _ensure_master(w3, chain_id)
-    funder = await funded(w3)
-    before = await ERC20.fns.balanceOf(MASTER.address).call(w3, to=PATH_USD)
-    for tag in (b"\x00\x00\x00\x00\x00\x01", b"\x00\x00\x00\x00\x00\x02"):
+    for tag in (bytes(6), b"\x00\x00\x00\x00\x00\x01", b"\x00\x00\x00\x00\x00\x02"):
         virtual = _virtual(tag)
+        assert await REG.fns.isVirtualAddress(virtual).call(w3)
+        assert (await REG.fns.resolveVirtualAddress(virtual).call(w3)).lower() == MASTER.address.lower()
         await send_call(w3, chain_id, funder, PATH_USD, ERC20.fns.transfer(virtual, 1000).data)
+        # the deposit lands on the master; the virtual address itself never holds a balance
         assert await ERC20.fns.balanceOf(virtual).call(w3, to=PATH_USD) == 0
-    # every userTag under the master forwards to the same master
-    assert await ERC20.fns.balanceOf(MASTER.address).call(w3, to=PATH_USD) == before + 2000
+    assert await ERC20.fns.balanceOf(MASTER.address).call(w3, to=PATH_USD) == before + 3000
 
 
 async def test_mint_and_transfer_from_forward_to_master(w3, chain_id, funded_account):

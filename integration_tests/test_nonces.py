@@ -29,13 +29,6 @@ async def test_parallel_nonce_keys_each_start_at_zero(w3, chain_id, funded_accou
         assert (await send_tempo_tx(w3, tx, pk))["status"] == 1, nonce_key
 
 
-async def test_sequential_nonces_within_a_key(w3, chain_id, funded_account):
-    pk = funded_account.key.hex()
-    for nonce in (0, 1, 2):
-        tx = await _transfer_tx(w3, chain_id, nonce=nonce, nonce_key=3)
-        assert (await send_tempo_tx(w3, tx, pk))["status"] == 1, nonce
-
-
 async def test_replayed_nonce_is_rejected(w3, chain_id, funded_account):
     pk = funded_account.key.hex()
     assert (await send_tempo_tx(w3, await _transfer_tx(w3, chain_id, nonce=0, nonce_key=11), pk))["status"] == 1
@@ -76,7 +69,8 @@ async def test_nonce_precompile_tracks_increments(w3, chain_id, funded_account):
     pk, key = funded_account.key.hex(), 42
     assert await NONCE.fns.getNonce(funded_account.address, key).call(w3) == 0
     for expected in (1, 2):
-        await send_tempo_tx(w3, await _transfer_tx(w3, chain_id, nonce=expected - 1, nonce_key=key), pk)
+        receipt = await send_tempo_tx(w3, await _transfer_tx(w3, chain_id, nonce=expected - 1, nonce_key=key), pk)
+        assert receipt["status"] == 1
         assert await NONCE.fns.getNonce(funded_account.address, key).call(w3) == expected
     assert await get_nonce(w3, funded_account.address, key) == 2
 

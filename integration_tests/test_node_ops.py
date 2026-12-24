@@ -40,9 +40,7 @@ def test_restart_resumes_from_persisted_state(tmp_path):
 def test_a_zero_consensus_duration_is_refused(tmp_path):
     """A duration flag must be positive: zero stops the node at parse time (#7941)."""
     node = dev_node(tmp_path, extra_args=["--consensus.wait-for-proposal", "0s"])
-    result = subprocess.run(node.command(), capture_output=True, text=True, timeout=60)
-    assert result.returncode != 0
-    assert "duration must be greater than zero" in result.stderr
+    assert "duration must be greater than zero" in _refused(node.command())
 
 
 def _refused(command: list[str]) -> str:

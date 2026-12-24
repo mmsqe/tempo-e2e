@@ -8,7 +8,7 @@ import time
 import pytest
 import requests
 
-from .anchoring import anchoring_node, bech32
+from .anchoring import NAME_INDEX, anchoring_node, bech32
 from .network import free_port, resolve_bin, terminate_process_group
 
 pytestmark = [pytest.mark.tempo, pytest.mark.anchoring]
@@ -20,7 +20,7 @@ SEARCH_PATH = "/NVNM-Chain/nvnmchain/anchoring/v1/registries/search"
 def tempo(tmp_path_factory):
     """This module's node, in place of the session's, running the index the service translates."""
     # Its own name, so pytest's `anchoringcurrent` link stays test_anchoring.py's node.
-    with anchoring_node(tmp_path_factory.mktemp("anchoring-service"), extra_args=["--anchoring.name-index"]) as node:
+    with anchoring_node(tmp_path_factory.mktemp("anchoring-service"), **NAME_INDEX) as node:
         yield node
 
 

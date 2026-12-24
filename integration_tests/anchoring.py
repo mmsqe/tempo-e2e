@@ -121,18 +121,18 @@ def load_dump(genesis: Path, datadir: Path, slots: dict[int, int]) -> None:
     run_binary(resolve_tempo_bin(), "init-from-binary-dump", *chain, str(dump))
 
 
+# A node running the registry name index. reth syncs its ExEx log to disk once a block, which a busy disk
+# cannot do every 50 ms: the index then stops for good, so this node makes its blocks slower.
+NAME_INDEX = {"extra_args": ["--anchoring.name-index"], "block_time": "250ms"}
+
+
 @contextmanager
-def anchoring_node(base: Path, *, owner: str | None = None, extra_args: list[str] | None = None) -> Iterator[TempoNode]:
+def anchoring_node(base: Path, *, owner: str | None = None, **node_options) -> Iterator[TempoNode]:
     """A dev node with the contract in genesis, ``owner`` named there if given, and the seed
     fixture loaded. The datadir is kept; ``-s`` prints how to resume it."""
     genesis = genesis_with_anchoring(base, storage={OWNER_SLOT: int(owner, 16)} if owner else None)
     load_dump(genesis, base / "node0", seed_fixture())
-    node = TempoNode(
-        datadir=base / "node0",
-        log_path=base / "node.log",
-        genesis=genesis,
-        extra_args=extra_args,
-    )
+    node = TempoNode(datadir=base / "node0", log_path=base / "node.log", genesis=genesis, **node_options)
     try:
         with running(node):
             yield node

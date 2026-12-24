@@ -2,6 +2,7 @@
 upgrades into or a configuration derives. The quorum signature is built here from the spec, since
 tempo-py has none."""
 
+import functools
 import os
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -549,16 +550,22 @@ class TestVouchers:
             assert UNKNOWN_FUNCTION in await call_revert(w3, CR.fns.verifyVoucher(channel, 1, b""))
 
 
+@functools.cache
+def _signed(make) -> tuple[bytes, bytes]:
+    """A digest and a signature over it by one key of ``make``'s type, which takes seconds to produce."""
+    digest = bytes(32)
+    return digest, make().sign(digest)
+
+
 @pytest.fixture(params=[slh_dsa_key, ml_dsa_key], ids=["slh-dsa", "ml-dsa"])
 async def pq_key(request, w3):
     """A fresh key of each type; skips on a node that cannot verify it."""
     await skip_before(w3, "T15")
-    key, digest = request.param(), bytes(32)
     try:
-        await SIG.fns.recover(digest, key.sign(digest)).call(w3)
+        await SIG.fns.recover(*_signed(request.param)).call(w3)
     except ContractLogicError:
         pytest.skip("tempo has no post-quantum keys")
-    return key
+    return request.param()
 
 
 async def _signed_by(w3, chain_id: int, key, calls):

@@ -36,15 +36,8 @@ def _record_connects(proxy: socket.socket, hosts: list[str]) -> None:
                 hosts.append(request[1].rsplit(":", 1)[0])
 
 
-class TestReportedIdentity:
-    async def test_chain_id_is_positive(self, chain_id):
-        assert chain_id > 0
-
-    async def test_eth_chain_id_matches(self, w3, chain_id):
-        assert await w3.eth.chain_id == chain_id
-
-    async def test_net_version_matches_chain_id(self, w3, chain_id):
-        assert int(await w3.net.version) == chain_id
+async def test_net_version_matches_chain_id(w3, chain_id):
+    assert int(await w3.net.version) == chain_id
 
 
 @pytest.mark.tempo

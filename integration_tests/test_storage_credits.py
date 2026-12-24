@@ -1,7 +1,6 @@
 """TIP-1060 storage credits (T7): deleting a slot mints a credit to its owner, a contract, never an EOA."""
 
 import pytest
-from tempo.constants import ALPHA_USD
 from tempo.constants import STABLECOIN_DEX_ADDRESS as DEX_ADDR
 
 from .abi import DEX
@@ -13,7 +12,6 @@ from .utils import (
     call_revert,
     create_token,
     deploy_contract,
-    fund_token,
     funded,
     new_account,
     send_call,
@@ -41,18 +39,6 @@ async def test_reserved_mode_reverts(w3):
         assert reason == "execution reverted"
     else:
         assert "InvalidMode" in reason or "0xa0042b17" in reason
-
-
-async def test_valid_mode_and_budget_calls_succeed(w3, chain_id):
-    payer = await funded(w3)
-    receipt = await send_calls(
-        w3,
-        chain_id=chain_id,
-        private_key=payer.key.hex(),
-        gas_limit=STATE_WRITE_GAS,
-        calls=[SC.fns.setMode(2), SC.fns.setBudget(7), SC.fns.setMode(0)],  # Direct, a budget, back to Refund
-    )
-    assert receipt["status"] == 1
 
 
 async def test_slot_deletion_mints_credit_to_contract(w3, chain_id):
@@ -89,29 +75,8 @@ async def test_credit_reduces_recreate_gas(w3, chain_id):
     assert 240_000 < gas_cold - gas_credited < 250_000
 
 
-async def test_dex_order_cancel_credits_the_maker(w3, chain_id):
-    maker = await funded(w3)
-    await fund_token(w3, chain_id=chain_id, to=maker.address, token=ALPHA_USD, amount=10_000_000_000)
-    assert await DEX.fns.storageCredits(maker.address).call(w3) == 0
-
-    order_id = await DEX.fns.nextOrderId().call(w3)
-    placed = await send_calls(
-        w3,
-        chain_id=chain_id,
-        private_key=maker.key.hex(),
-        gas_limit=STATE_WRITE_GAS,
-        calls=[approve_call(DEX_ADDR, ALPHA_USD), DEX.fns.place(ALPHA_USD, 2_000_000_000, False, 0)],
-    )
-    assert placed["status"] == 1
-    assert await DEX.fns.storageCredits(maker.address).call(w3) == 0  # placing does not credit
-
-    await send_call(w3, chain_id, maker, DEX.fns.cancel(order_id))
-    # cancelling frees the order's storage slots, crediting the maker for a future reuse (TIP-1064)
-    assert 0 < await DEX.fns.storageCredits(maker.address).call(w3) <= 6
-
-
-async def test_dex_replace_consumes_maker_credits(w3, chain_id, funded_account):
-    """TIP-1064: credits from a cancel pay for the maker's next identical placement."""
+async def test_dex_cancel_credits_the_maker_and_a_replace_consumes_them(w3, chain_id, funded_account):
+    """TIP-1064: cancelling frees the order's slots, and the credits pay for the maker's next identical placement."""
     maker = await funded(w3)
     token = await create_token(w3, chain_id=chain_id, admin=funded_account, mint=(maker.address, 10_000_000_000))
     await send_call(w3, chain_id, maker, **approve_call(DEX_ADDR, token))
@@ -119,9 +84,10 @@ async def test_dex_replace_consumes_maker_credits(w3, chain_id, funded_account):
     place = DEX.fns.place(token, 2_000_000_000, False, 0)
     order_id = await DEX.fns.nextOrderId().call(w3)
     first = await send_call(w3, chain_id, maker, place)  # no credits: full storage cost
+    assert await DEX.fns.storageCredits(maker.address).call(w3) == 0  # placing does not credit
     await send_call(w3, chain_id, maker, DEX.fns.cancel(order_id))
     earned = await DEX.fns.storageCredits(maker.address).call(w3)
-    assert earned > 0
+    assert 0 < earned <= 6
 
     second = await send_call(w3, chain_id, maker, place)  # reuses the freed slots
     assert await DEX.fns.storageCredits(maker.address).call(w3) < earned  # credits were consumed...
@@ -136,7 +102,7 @@ async def test_mode_and_budget_are_transient(w3, chain_id):
         chain_id=chain_id,
         private_key=payer.key.hex(),
         gas_limit=STATE_WRITE_GAS,
-        calls=[SC.fns.setMode(2), SC.fns.setBudget(7)],
+        calls=[SC.fns.setMode(0), SC.fns.setMode(2), SC.fns.setBudget(7)],  # Refund, Direct, a budget
     )
     assert receipt["status"] == 1
     # the next tx (and eth_call) observes the defaults again: Refund mode, zero budget

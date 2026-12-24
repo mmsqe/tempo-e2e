@@ -89,6 +89,8 @@ async def test_blocked_transfer_is_escrowed_and_claimable(w3, chain_id):
     expected = receiver_before + 4000 - gas_cost_in_token(claimed)
     assert await ERC20.fns.balanceOf(receiver.address).call(w3, to=PATH_USD) == expected
     assert await GUARD.fns.balanceOf(witness).call(w3) == 0  # receipt consumed
+    reason = await call_revert(w3, GUARD.fns.claim(receiver.address, witness), sender=receiver.address)
+    assert "InvalidReceipt" in reason or "0xc0098aac" in reason
 
 
 async def test_blocked_mint_is_escrowed_and_claimable(w3, chain_id, funded_account):
@@ -224,17 +226,6 @@ async def test_transfer_from_blocked_still_consumes_allowance(w3, chain_id):
     assert await GUARD.fns.balanceOf(witness).call(w3) == 3000  # escrowed
     assert await ERC20.fns.balanceOf(owner.address).call(w3, to=PATH_USD) == owner_before - 3000  # left the owner
     assert await ERC20.fns.balanceOf(receiver.address).call(w3, to=PATH_USD) == receiver_before  # not delivered
-
-
-async def test_double_claim_reverts(w3, chain_id):
-    sender, receiver = await funded(w3), await funded(w3)
-    await _set_receive_policy(w3, chain_id, receiver, REJECT_ALL, ALLOW_ALL, receiver.address)
-    _amount, witness = await _block_transfer(w3, chain_id, sender, receiver, 4000)
-
-    # first claim consumes the receipt
-    await send_call(w3, chain_id, receiver, GUARD.fns.claim(receiver.address, witness))
-    reason = await call_revert(w3, GUARD.fns.claim(receiver.address, witness), sender=receiver.address)
-    assert "InvalidReceipt" in reason or "0xc0098aac" in reason
 
 
 async def test_direct_transfer_to_guard_reverts(w3):

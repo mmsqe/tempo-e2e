@@ -15,7 +15,6 @@ dev = [
     "pytest>=9.0.0",
     "pytest-asyncio>=1.0.0",
     "pytest-xdist>=3.6.0",
-    "flaky>=3.8.1",
     "pytest-github-actions-annotate-failures>=0.3.0",
     "ruff>=0.15.0",
     "dilithium-py>=1.5.1",  # ML-DSA-65 (FIPS 204) signer, pure Python
@@ -30,11 +29,14 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["integration_tests"]
 python_files = ["test_*.py"]
-addopts = "-ra"
+# `--dist` only matters under `-n`; conftest's `_worker_group` names the groups.
+addopts = "-ra --dist loadgroup"
 filterwarnings = [
     # web3's AsyncHTTPProvider passes enable_cleanup_closed=True to aiohttp, a no-op that
     # warns on Python >= 3.12.7 where the CPython bug it worked around is fixed.
     "ignore:enable_cleanup_closed ignored:DeprecationWarning",
+    # jsonmerge, which tempo-py's devnet loads, imports a name jsonschema is retiring.
+    "ignore:jsonschema.RefResolver is deprecated:DeprecationWarning",
 ]
 markers = [
     "slow: long-running tests",

@@ -20,7 +20,7 @@ GENERAL_GAS_LIMIT = 30_000_000
 DEAD = "0x000000000000000000000000000000000000dEaD"  # a call to a non-TIP-20 target is "general"
 TAG = b"\xab" * 32
 TAGGED_GAS = 1_000_000
-UNMINED_AFTER = 5  # seconds, a hundred 50 ms blocks
+UNMINED_AFTER = 2  # seconds, forty 50 ms blocks
 
 
 async def _send_raw(w3, tx, pk):

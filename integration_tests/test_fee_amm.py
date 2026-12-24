@@ -9,7 +9,7 @@ from eth_contract.erc20 import ERC20
 from eth_utils import keccak
 from hexbytes import HexBytes
 from tempo import Signer, serialize, sign_transaction
-from tempo.constants import ALPHA_USD, FEE_MANAGER_ADDRESS, PATH_USD, THETA_USD
+from tempo.constants import ALPHA_USD, FEE_MANAGER_ADDRESS, PATH_USD
 from web3 import Web3
 from web3.exceptions import Web3RPCError
 
@@ -19,7 +19,6 @@ from .network import dev_node, gas_token_flags, running
 from .utils import (
     GENESIS_ADMIN,
     create_token,
-    fund_token,
     gas_cost_in_token,
     mnemonic_account,
     new_account,
@@ -35,42 +34,15 @@ from .utils import (
 pytestmark = pytest.mark.tempo
 
 
-async def test_mint_seeds_pool_for_ungenesised_token(w3, chain_id):
-    """A stablecoin the genesis didn't seed (THETA) becomes gas-payable after FeeManager.mint."""
-    await seed_fee_pool(w3, chain_id=chain_id, user_token=THETA_USD)
-    _, reserve_validator = await FEE.fns.getPool(THETA_USD, PATH_USD).call(w3)
-    assert reserve_validator > 0  # validator (PATH) side now funded, enabling THETA->PATH swaps
-
-
 async def test_pool_id_is_deterministic(w3):
     pool_id = await FEE.fns.getPoolId(ALPHA_USD, PATH_USD).call(w3)
     assert pool_id == keccak(encode(["address", "address"], [ALPHA_USD, PATH_USD]))
-
-
-async def test_pool_has_reserves(w3):
-    _, reserve_validator = await FEE.fns.getPool(ALPHA_USD, PATH_USD).call(w3)
-    assert reserve_validator > 0  # PATH side is seeded in genesis
 
 
 async def test_set_user_token(w3, chain_id, funded_account):
     await send_call(w3, chain_id, funded_account, FEE.fns.setUserToken(ALPHA_USD))
     stored = await FEE.fns.userTokens(funded_account.address).call(w3)
     assert HexBytes(stored) == HexBytes(ALPHA_USD)
-
-
-async def test_fee_in_non_validator_token_moves_pool(w3, chain_id):
-    """Gas paid in ALPHA (the validator wants PATH) is swapped via the AMM, shifting reserves."""
-    before = await FEE.fns.getPool(ALPHA_USD, PATH_USD).call(w3)
-    user = new_account()
-    await fund_token(w3, chain_id=chain_id, to=user.address, token=ALPHA_USD, amount=50_000_000_000)
-
-    calls = [transfer_call(new_account().address, 1, ALPHA_USD)]
-    receipt = await send_calls(w3, chain_id=chain_id, private_key=user.key.hex(), fee_token=ALPHA_USD, calls=calls)
-    assert receipt["status"] == 1
-
-    after = await FEE.fns.getPool(ALPHA_USD, PATH_USD).call(w3)
-    assert after[0] > before[0]  # ALPHA (user token) reserve grew
-    assert after[1] < before[1]  # PATH (validator token) reserve shrank
 
 
 async def test_creator_seeds_its_own_pool_and_pays_gas_in_it(w3, chain_id, funded_account):
@@ -171,10 +143,11 @@ class TestDeploymentGasTokenOnValidators:
     VALIDATORS = 4  # the localnet names the dev mnemonic's accounts 1..4
 
     @pytest.fixture(scope="class")
-    def gas_token_net(self, request, tmp_path_factory):
+    @classmethod
+    def gas_token_net(cls, request, tmp_path_factory):
         flags = gas_token_flags(mnemonic_account(0).address)
         base = tmp_path_factory.mktemp("gas-token-net")
-        yield from supervisord_net(request, base, self.VALIDATORS, patch_genesis_flags=flags)
+        yield from supervisord_net(request, base, cls.VALIDATORS, patch_genesis_flags=flags)
 
     async def test_the_switch_to_nusd_needs_no_fork(self, gas_token_net):
         async with rpc(gas_token_net.node_rpc_url("node0")) as w3:

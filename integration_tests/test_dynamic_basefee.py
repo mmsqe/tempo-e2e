@@ -32,7 +32,7 @@ def _next_base_fee(fee: int, gas: int) -> int:
     return min(max(nxt, BASE_FEE_FLOOR), BASE_FEE_CAP)
 
 
-async def _load_window(w3, chain_id, *, senders, transfers, tail=8):
+async def _load_window(w3, chain_id, *, senders, transfers, tail=3):
     """Fire one tx of ``transfers`` fresh-account creations per sender; return the blocks from just
     before the first receipt to ``tail`` past the last, covering the fee rise and the idle decay."""
     receipts = await asyncio.gather(
@@ -54,7 +54,7 @@ async def _load_window(w3, chain_id, *, senders, transfers, tail=8):
 
 
 async def test_base_fee_rises_on_congestion_and_decays_when_idle(w3, chain_id):
-    senders = [await funded(w3) for _ in range(6)]
+    senders = await asyncio.gather(*(funded(w3) for _ in range(6)))
 
     # each tx is 30 fresh-account creations (~7.5M gas); a block packs several, well past the 10M target
     blocks = await _load_window(w3, chain_id, senders=senders, transfers=30)
@@ -69,7 +69,7 @@ async def test_base_fee_rises_on_congestion_and_decays_when_idle(w3, chain_id):
 
 async def test_base_fee_follows_the_update_formula(w3, chain_id):
     """Every observed transition matches the TIP-1067 integer formula and stays inside [floor, cap]."""
-    senders = [await funded(w3) for _ in range(3)]
+    senders = await asyncio.gather(*(funded(w3) for _ in range(3)))
 
     blocks = await _load_window(w3, chain_id, senders=senders, transfers=20)
     assert any(b["gasUsed"] > 0 for b in blocks)  # the load landed inside the window

@@ -7,24 +7,12 @@ from .utils import RETURN_42_INIT, RETURN_42_RUNTIME, deploy_contract
 pytestmark = pytest.mark.tempo
 
 
-async def test_deploy_sets_code(w3, chain_id, funded_account):
-    receipt, address = await deploy_contract(
-        w3, chain_id=chain_id, private_key=funded_account.key.hex(), bytecode=RETURN_42_INIT
-    )
+async def test_a_deployment_stores_code_that_answers_at_its_own_address(w3, chain_id, funded_account):
+    pk = funded_account.key.hex()
+    receipt, address = await deploy_contract(w3, chain_id=chain_id, private_key=pk, bytecode=RETURN_42_INIT)
     assert receipt["status"] == 1
-    assert address is not None
     assert await w3.eth.get_code(address) == RETURN_42_RUNTIME
-
-
-async def test_deployed_contract_is_callable(w3, chain_id, funded_account):
-    _, address = await deploy_contract(
-        w3, chain_id=chain_id, private_key=funded_account.key.hex(), bytecode=RETURN_42_INIT
-    )
     assert int((await w3.eth.call({"to": address, "data": "0x"})).hex(), 16) == 42
 
-
-async def test_sequential_deploys_get_distinct_addresses(w3, chain_id, funded_account):
-    pk = funded_account.key.hex()
-    _, addr1 = await deploy_contract(w3, chain_id=chain_id, private_key=pk, bytecode=RETURN_42_INIT)
-    _, addr2 = await deploy_contract(w3, chain_id=chain_id, private_key=pk, bytecode=RETURN_42_INIT)
-    assert addr1 != addr2
+    _, again = await deploy_contract(w3, chain_id=chain_id, private_key=pk, bytecode=RETURN_42_INIT)
+    assert again != address

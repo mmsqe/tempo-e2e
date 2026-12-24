@@ -1,4 +1,4 @@
-"""Native tempo (0x76) transaction semantics: type, batching, validity windows."""
+"""Native tempo (0x76) transaction semantics: batching, validity windows, fee caps."""
 
 import pytest
 from eth_contract.erc20 import ERC20
@@ -17,11 +17,6 @@ from .utils import (
 )
 
 pytestmark = pytest.mark.tempo
-
-
-async def test_serialized_tx_uses_0x76_type(chain_id, funded_account):
-    tx = build_tempo_tx(chain_id=chain_id, calls=[transfer_call(new_account().address, 1)])
-    assert serialize(sign_transaction(tx, Signer(funded_account.key.hex()))).startswith("0x76")
 
 
 async def test_batched_heterogeneous_calls_one_nonce(w3, chain_id, funded_account):

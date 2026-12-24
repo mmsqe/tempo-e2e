@@ -19,6 +19,7 @@ from .anchoring import IMPLEMENTATION, IMPLEMENTATION_SLOT, LAUNCH_RUNTIME_HASH,
 from .network import (
     DEV_GENESIS_ACCOUNTS,
     _genesis_help,
+    default_genesis,
     dev_node,
     generate_dev_genesis,
     genesis_alloc,
@@ -75,14 +76,14 @@ class TestAnchoring:
         with pytest.raises(RuntimeError, match="--anchoring-owner needs T12 at genesis"):
             generate_dev_genesis(tmp_path, anchoring=True, anchoring_owner=self.OWNER, fork_times=self.T12_LATER)
 
-    def test_a_genesis_without_the_flag_carries_no_contract(self, tmp_path):
+    def test_a_genesis_without_the_flag_carries_no_contract(self):
         """Upstream's own networks generate the same way and must not pick it up."""
-        assert ANCHORING_ADDRESS.lower() not in genesis_alloc(generate_dev_genesis(tmp_path))
+        assert ANCHORING_ADDRESS.lower() not in genesis_alloc(default_genesis())
 
 
-def test_ousd_is_where_mainnet_has_it(tmp_path):
+def test_ousd_is_where_mainnet_has_it():
     """The dev genesis creates OUSD from its mainnet creator and salt, so apps meet it at one address."""
-    storage = genesis_alloc(generate_dev_genesis(tmp_path))[OUSD.lower()]["storage"]
+    storage = genesis_alloc(default_genesis())[OUSD.lower()]["storage"]
     assert {b"OpenUSD", b"OUSD"} <= set(_strings(storage)), "name and symbol"
 
 
@@ -94,8 +95,8 @@ def test_hardfork_writes_later_forks_null(tmp_path, fork_times, t13):
     assert (config["t12Time"], config["t13Time"], config["t14Time"]) == (0, t13, None)
 
 
-def test_the_reserved_stablecoin_is_named_nusd(tmp_path):
-    storage = genesis_alloc(generate_dev_genesis(tmp_path))[PATH_USD.lower()]["storage"]
+def test_the_reserved_stablecoin_is_named_nusd():
+    storage = genesis_alloc(default_genesis())[PATH_USD.lower()]["storage"]
     assert _strings(storage).count(b"nUSD") == 2, "name and symbol"
 
 
@@ -150,7 +151,7 @@ def test_tempo_refuses_a_bad_genesis_field(tmp_path, config, reason):
     """``tempo init`` refuses the dev genesis with ``config`` merged into its chain config."""
     if not _checks_fields():
         pytest.skip("tempo predates the genesis field checks")
-    genesis = json.loads(generate_dev_genesis(tmp_path / "xtask").read_text())
+    genesis = json.loads(default_genesis().read_text())
     genesis["config"].update(config)
     path = tmp_path / "genesis.json"
     path.write_text(json.dumps(genesis))

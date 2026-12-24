@@ -29,8 +29,8 @@ from .anchoring import (
 )
 from .conftest import supervisord_net
 from .network import (
-    ACTIVATION_LEAD,
     TempoNode,
+    activate,
     dev_node,
     fork_flags,
     fork_schedule,
@@ -61,6 +61,9 @@ from .utils import (
 from .utils import GENESIS_ADMIN as ADMIN
 
 pytestmark = [pytest.mark.tempo, pytest.mark.slow]
+
+# Seconds from launching a chain to a fork it schedules: startup, then some pre-fork blocks.
+ACTIVATION_LEAD = 15
 
 MMR_FORK = "t10_time"  # once put a precompile, which answers before code, at 0x…0a00
 OWNER_FORK = "t12_time"
@@ -158,8 +161,8 @@ class TestForkBoundaries:
     async def test_a_boundary_installs_the_genesis_state_it_skipped(self, fork, head_chain, tmp_path):
         """Otherwise a node that upgraded through ``fork`` would differ from one synced from genesis."""
         head, head_alloc = head_chain
-        activation = int(time.time()) + ACTIVATION_LEAD
-        node = dev_node(tmp_path, log_name=f"{fork}.log", fork_times=fork_schedule(fork, activation))
+        held = fork_schedule(fork, FAR_FUTURE)
+        node = dev_node(tmp_path, log_name=f"{fork}.log", fork_times=held)
 
         # Whatever the scheduled genesis omits or holds older code for is precisely what the boundary owes.
         scheduled = genesis_alloc(node.genesis)
@@ -171,13 +174,12 @@ class TestForkBoundaries:
 
         async with _up(node) as (w3, _), rpc(head) as head_w3:
             # Pre-fork: a live chain one fork short, on the scheduled genesis's code.
-            await _assert_before(w3, activation, fork)
             assert _fork_name(fork) not in await active_forks(w3)
             for address in owed:
                 launch = bytes.fromhex(scheduled.get(address, {}).get("code", "0x")[2:])
                 assert bytes(await w3.eth.get_code(to_checksum_address(address))) == launch, address
 
-            await wait_for_timestamp(w3, activation)
+            activate(node, *held)
 
             # Post-fork: the executor installed it all on a chain already running without it.
             assert {_fork_name(f) for f in xtask_forks()} <= await active_forks(w3)
@@ -185,21 +187,20 @@ class TestForkBoundaries:
 
     async def test_crossing_t10_leaves_the_anchoring_contract_alone(self, tmp_path):
         """Its code, storage and answers come through the boundary unchanged."""
-        activation = int(time.time()) + ACTIVATION_LEAD
         seed = seed_fixture()
-        genesis = genesis_with_anchoring(tmp_path, storage=seed, fork_times=fork_schedule(MMR_FORK, activation))
+        held = fork_schedule(MMR_FORK, FAR_FUTURE)
+        node = _node(tmp_path, genesis_with_anchoring(tmp_path, storage=seed, fork_times=held))
         listing = ANCHORING.fns.registries(0, Page()).data
 
         async def state(w3):
             answer = bytes(await w3.eth.call({"to": ANCHORING_ADDRESS, "data": listing}))
             return await _fingerprint(w3, ANCHORING_ADDRESS, map(hex, seed)), answer
 
-        async with _up(_node(tmp_path, genesis)) as (w3, _):
-            await _assert_before(w3, activation, MMR_FORK)
+        async with _up(node) as (w3, _):
             before = await state(w3)
             assert before[0]["code"] == PROXY_CODE.hex()
 
-            await wait_for_timestamp(w3, activation)
+            activate(node, *held)
 
             assert _fork_name(MMR_FORK) in await active_forks(w3)
             assert await state(w3) == before
@@ -207,8 +208,8 @@ class TestForkBoundaries:
     async def test_crossing_t13_stops_the_ethereum_system_calls(self, tmp_path):
         """TIP-1119: every block before T13 calls the beacon-root and request contracts once and none from
         it on does, so a counter at each stops at the number of the last block before the fork."""
-        activation = int(time.time()) + ACTIVATION_LEAD
-        genesis = generate_dev_genesis(tmp_path / "xtask", fork_times=fork_schedule(SYSTEM_CALLS_FORK, activation))
+        held = fork_schedule(SYSTEM_CALLS_FORK, FAR_FUTURE)
+        genesis = generate_dev_genesis(tmp_path / "xtask", fork_times=held)
         assert not {a.lower() for a in ETHEREUM_SYSTEM_CONTRACTS} & set(genesis_alloc(genesis))
         counters = {a: {"balance": "0x0", "code": CALL_COUNTER} for a in ETHEREUM_SYSTEM_CONTRACTS}
         node = patched_node(tmp_path, genesis, lambda spec: spec["alloc"].update(counters))
@@ -217,11 +218,10 @@ class TestForkBoundaries:
             return [int.from_bytes(await w3.eth.get_storage_at(a, 0, block), "big") for a in ETHEREUM_SYSTEM_CONTRACTS]
 
         async with _up(node) as (w3, _):
-            await _assert_before(w3, activation, SYSTEM_CALLS_FORK)
             early = await w3.eth.block_number
             assert await calls(w3, early) == [early] * len(ETHEREUM_SYSTEM_CONTRACTS), "one call a block before T13"
 
-            await wait_for_timestamp(w3, activation)
+            activation = activate(node, *held)
             await wait_for_block(w3, await w3.eth.block_number + 10)
 
             [last] = set(await calls(w3, "latest"))
@@ -230,15 +230,14 @@ class TestForkBoundaries:
 
     async def test_crossing_t14_demotes_admin_keys(self, tmp_path):
         """TIP-1137: a key stored as an admin before T14 stays a key from it on, and no longer an admin."""
-        activation = int(time.time()) + ACTIVATION_LEAD
-        genesis = generate_dev_genesis(tmp_path / "xtask", fork_times=fork_schedule(ADMIN_KEYS_FORK, activation))
-        async with _up(_node(tmp_path, genesis)) as (w3, send):
+        held = fork_schedule(ADMIN_KEYS_FORK, FAR_FUTURE)
+        node = _node(tmp_path, generate_dev_genesis(tmp_path / "xtask", fork_times=held))
+        async with _up(node) as (w3, send):
             key = new_account().address
             await send(ACCOUNT_KEYCHAIN.fns.authorizeAdminKey(key, 0, bytes(32)))
             assert await ACCOUNT_KEYCHAIN.fns.isAdminKey(ADMIN.address, key).call(w3)
-            await _assert_before(w3, activation, ADMIN_KEYS_FORK)
 
-            await wait_for_timestamp(w3, activation)
+            activate(node, *held)
             assert not await ACCOUNT_KEYCHAIN.fns.isAdminKey(ADMIN.address, key).call(w3)
             _, key_id, _, _, is_revoked = await ACCOUNT_KEYCHAIN.fns.getKey(ADMIN.address, key).call(w3)
             assert (to_checksum_address(key_id), is_revoked) == (key, False)
@@ -285,7 +284,7 @@ def lane_net(request, tmp_path_factory):
     """Validators crossing the newest lane fork, and its activation time."""
     lane = _lane_forks()
     # A localnet takes longer than a dev node to finalize its first block.
-    activation = int(time.time()) + 3 * ACTIVATION_LEAD
+    activation = int(time.time()) + 4 * ACTIVATION_LEAD
     flags = fork_flags(dict.fromkeys(lane[:-1], 0) | {lane[-1]: activation})
     base = tmp_path_factory.mktemp("lane-net")
     for net in supervisord_net(request, base, TestNvnmLaneOnValidators.VALIDATORS, patch_genesis_flags=flags):
@@ -331,9 +330,9 @@ class TestCrossingT12:
     implementation is deployed, whichever comes last, owned by the validator registry's owner."""
 
     @staticmethod
-    def chain(base: Path, activation: int):
-        genesis = generate_dev_genesis(base / "xtask", fork_times=fork_schedule(OWNER_FORK, activation), anchoring=True)
-        return _up(_node(base, genesis))
+    def chain(base: Path) -> TempoNode:
+        held = fork_schedule(OWNER_FORK, FAR_FUTURE)
+        return _node(base, generate_dev_genesis(base / "xtask", fork_times=held, anchoring=True))
 
     @staticmethod
     async def assert_behind_the_proxy(w3, send) -> None:
@@ -345,18 +344,17 @@ class TestCrossingT12:
         assert to_checksum_address(await ANCHORING.fns.owner().call(w3)) == ADMIN.address
 
     async def test_the_implementation_deployed_first_takes_over_at_t12(self, tmp_path):
-        activation = int(time.time()) + 2 * ACTIVATION_LEAD  # startup, then two transactions before T12
-        async with self.chain(tmp_path, activation) as (w3, send):
+        node = self.chain(tmp_path)
+        async with _up(node) as (w3, send):
             assert await add_registry(send, "before") == [(ADMIN.address, 1, "before")]
             await deploy_implementation(send)
-            await _assert_before(w3, activation, OWNER_FORK)
-            await wait_for_timestamp(w3, activation)
+            activate(node, *fork_schedule(OWNER_FORK, FAR_FUTURE))
             await self.assert_behind_the_proxy(w3, send)
 
     async def test_t12_waits_for_the_implementation(self, tmp_path):
-        activation = int(time.time()) + ACTIVATION_LEAD
-        async with self.chain(tmp_path, activation) as (w3, send):
-            await wait_for_timestamp(w3, activation)
+        node = self.chain(tmp_path)
+        async with _up(node) as (w3, send):
+            activate(node, *fork_schedule(OWNER_FORK, FAR_FUTURE))
             assert keccak(await w3.eth.get_code(ANCHORING_ADDRESS)) == LAUNCH_RUNTIME_HASH
             assert await add_registry(send, "before") == [(ADMIN.address, 1, "before")]
             await deploy_implementation(send)

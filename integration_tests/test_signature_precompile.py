@@ -115,7 +115,7 @@ async def test_verify_keychain_rejects_expired_key(w3, chain_id):
     blob = _keychain_blob(Signer(key.key.hex()), account.address)
 
     # authorizeKey rejects a past expiry, so set a near-future one and wait for the chain to pass it
-    expiry = await latest_timestamp(w3) + 6
+    expiry = await latest_timestamp(w3) + 3
     await _authorize(w3, chain_id, account, key.address, is_admin=False, expiry=expiry)
     assert await SIG.fns.verifyKeychain(account.address, HASH, blob).call(w3)  # active while unexpired
 

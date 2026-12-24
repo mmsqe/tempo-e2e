@@ -61,8 +61,8 @@ async def test_dev_blocks_have_no_consensus_context(w3):
 async def test_priority_fee_suggestion_samples_zero_tips(tmp_path, flags, suggested):
     """The gas oracle counts zero-tip transactions unless ``--gpo.ignoreprice`` skips them (#8329). One
     block holds three zero-tip calls and a tipped one; ``--gpo.blocks 1`` samples that block alone, and
-    five-second blocks keep it the latest while the oracle is asked."""
-    with running(dev_node(tmp_path, block_time="5s", extra_args=["--gpo.blocks", "1", *flags])) as node:
+    two-second blocks keep it the latest while the oracle is asked."""
+    with running(dev_node(tmp_path, block_time="2s", extra_args=["--gpo.blocks", "1", *flags])) as node:
         async with rpc(node) as w3:
             payer = await funded(w3)
             nonce = await w3.eth.get_transaction_count(payer.address)

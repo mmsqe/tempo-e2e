@@ -10,12 +10,20 @@ from eth_utils import keccak
 from tempo.constants import FEE_MANAGER_ADDRESS, PATH_USD
 
 from .abi import FEE
-from .network import default_genesis, dev_node, patched_node, resolve_tempo_bin, run_binary, running, xtask_nvnm_forks
+from .network import (
+    activate,
+    default_genesis,
+    dev_node,
+    patched_node,
+    resolve_tempo_bin,
+    run_binary,
+    running,
+    xtask_nvnm_forks,
+)
 from .utils import (
     active_forks,
     call_revert,
     funded,
-    latest_timestamp,
     new_account,
     rpc,
     send_call,
@@ -144,14 +152,9 @@ async def test_a_running_chain_splits_from_n1(running_chain):
         payer = await funded(w3)
         *_, (kept, dev, buy) = await one_fee(w3, payer)
         assert kept > 0 and dev == buy == 0
-        opens = await latest_timestamp(w3) + 5
 
     # A release schedules N1 and names the wallets in the genesis config; the node restarts on its own data.
-    running_chain.stop()
-    spec = json.loads(running_chain.genesis.read_text())
-    spec["config"] |= {"n1Time": opens, "feeDevshare": WALLETS[0], "feeBuyback": WALLETS[1]}
-    running_chain.genesis.write_text(json.dumps(spec))
-    running_chain.start().wait_for_rpc(want_timestamp=opens)
+    activate(running_chain, "n1_time", feeDevshare=WALLETS[0], feeBuyback=WALLETS[1])
 
     async with rpc(running_chain) as w3:
         # The proposer's fees from before N1 are held too.

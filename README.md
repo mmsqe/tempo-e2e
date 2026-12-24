@@ -13,6 +13,12 @@ make test-consensus-docker # same, but validators run in Docker containers
 make lint                  # ruff
 ```
 
+## Parallel runs
+
+`make test`, `test-tempo` and `test-consensus` run on pytest-xdist workers (`-n auto`), each with a
+dev node of its own. `make test N=4` sets how many; `N=0`, like plain `pytest`, runs one test at a
+time. Use that with `--pdb`, `-s` or `--tempo-rpc`, where every worker would write to the same chain.
+
 ## Consensus localnet
 
 `make test-consensus` (or `pytest -m consensus --consensus`) launches four
@@ -155,19 +161,19 @@ node's cores, not the pod's limit, and replay starts 4 fewer workers than it cou
 
 | File | TIP(s) | Covers |
 |---|---|---|
-| `test_smoke.py` | — | node connected, chain started, blocks advance |
-| `test_chain_id.py` | — | `eth_chainId` / `net_version` consistency |
+| `test_smoke.py` | — | blocks advance |
+| `test_chain_id.py` | — | `net_version` matches the chain id; a chain id no binary claims; bootnodes by chain id (`slow`) |
 | `test_rpc.py` | TIP-1031 | client version, not-syncing, tx-by-hash (0x76 AA), block receipts, state override, the gas-price oracle over zero tips |
-| `test_eip1559.py` | EIP-1559 | base fee present, effective price ≤ maxFee, maxFee-below-basefee rejection |
+| `test_eip1559.py` | EIP-1559 | effective price is base fee plus tip, capped by maxFee; maxFee-below-basefee rejection |
 | `test_fee_history.py` | — | `eth_feeHistory` shape and reward percentiles |
-| `test_filters.py` | — | event logs / filters: transfer log, `get_logs`, block & log filters |
+| `test_filters.py` | — | event logs / filters: `get_logs` over a range, block & log filters, query limits |
 | `test_indexer.py` | — | `eth_getTransactions` / `token_*`: wire contract vs the stubs, semantics vs an `eth_` oracle (`--indexer`) and vs tidx (`--tidx`) |
 | `test_subscribe.py` | — | `eth_subscribe`: new heads, logs |
 | `test_tracing.py` | — | callTracer, struct logs and vmTrace of a batch's every call, a failing call, a self-destruct, a block's traces |
 | `test_contract.py` | — | EVM contract deploy + call via tempo (0x76) txs |
 | `test_native_token.py` | — | no native token: `BALANCE` opcode is 0, `eth_getBalance` is a fixed placeholder |
 | `test_block_hashes.py` | EIP-2935 | history-storage predeploy: present at genesis, in-window hash read, out-of-window revert |
-| `test_mempool.py` | — | `txpool_status`/`content` and `operator_peers` RPCs |
+| `test_mempool.py` | — | `txpool_content` and `operator_peers` RPCs; what the pool admits, holds and evicts |
 | `test_faucet.py` | — | `tempo_fundAddress` faucet RPC |
 | `test_simulate.py` | — | `tempo_simulateV1`: gas for a reverting call, transfer trace + TIP-20 metadata |
 | `test_validation.py` | — | malformed / unfunded tx rejection |
@@ -187,7 +193,7 @@ node's cores, not the pod's limit, and replay starts 4 fewer workers than it cou
 
 | File | TIP(s) | Covers |
 |---|---|---|
-| `test_tempo_tx.py` | — | native 0x76 tx: type, heterogeneous batching under one nonce, validity windows |
+| `test_tempo_tx.py` | — | native 0x76 tx: heterogeneous batching under one nonce, validity windows, a tip above the fee cap |
 | `test_p256_webauthn.py` | — | P-256 / WebAuthn (passkey) signatures, as the sender and as a keychain access key |
 | `test_standard_tx.py` | TIP-1060 | unmodified type-2 tx pays gas in the default stablecoin |
 | `test_nonces.py` | — | 2D nonces: parallel keys, sequencing, replay, Nonce precompile |
@@ -204,7 +210,7 @@ node's cores, not the pod's limit, and replay starts 4 fewer workers than it cou
 
 | File | TIP(s) | Covers |
 |---|---|---|
-| `test_tip20.py` | TIP-20 | transfer, approve/transferFrom, batches, transferWithMemo |
+| `test_tip20.py` | TIP-20 | transfer, approve/transferFrom, transferWithMemo |
 | `test_tip20_factory.py` | TIP-20, TIP-1006 | factory: createToken, ISSUER_ROLE, mint, burn, `burnAt` (T12) |
 | `test_virtual_address.py` | TIP-1022, TIP-1035 | virtual addresses (T3+): deposit/mint/transferFrom forward to master |
 | `test_channel_reserve.py` | TIP-1034, TIP-1035 | payment-channel reserve (T5): lock, voucher settle, close/refund |
@@ -221,7 +227,7 @@ node's cores, not the pod's limit, and replay starts 4 fewer workers than it cou
 
 | File | TIP(s) | Covers |
 |---|---|---|
-| `test_fee_amm.py` | — | gas paid in a non-validator stablecoin via the FeeManager AMM pool, no-pool token rejected naming the fee token |
+| `test_fee_amm.py` | — | a creator seeds a FeeManager AMM pool and pays gas through it, no-pool token rejected naming the fee token, the temporary deployment gas token |
 | `test_fee_routing.py` | TIP-1033 | two-hop FeeAMM routing X→ALPHA→PATH; direct-pool preference; m² haircut |
 | `test_fee_token.py` | TIP-1115 | pay gas in a chosen stablecoin via the `fee_token` field (FeeAMM), or by the fallback list when none is named |
 | `test_fee_sponsor.py` | — | a fee payer covers gas for another account; unfunded payer rejected |

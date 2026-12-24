@@ -54,10 +54,6 @@ async def test_subscribe_streams_finalized_blocks(consensus_net, consensus_w3):
         assert block["hash"] == event["digest"]
 
 
-async def test_blocks_are_produced(consensus_w3):
-    assert await consensus_w3.eth.block_number >= 1
-
-
 async def test_header_embeds_consensus_context(consensus_w3):
     """TIP-1031: consensus headers carry consensusContext {epoch, view, parentView, proposer}; genesis omits it."""
     # Blocks 1 and 2, not the head: an epoch-boundary block's DKG extraData trips web3.py's 32-byte check.

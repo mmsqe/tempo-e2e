@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import functools
 import json
 import os
@@ -34,8 +35,13 @@ PORT_TAKEN = re.compile(r"address \S+:(\d+) \([^)]*\) is already in use")
 # A follower's upstream that refuses: the discard port, so no block comes over websocket.
 DEAD_UPSTREAM = "ws://127.0.0.1:9"
 
-# Seconds from launching a chain to a fork it schedules: startup, then some pre-fork blocks.
-ACTIVATION_LEAD = 30
+# reth sizes its thread pools to the host and computes state roots in parallel from five cores up, so an idle
+# dev node on a workstation keeps a core busy. Four is what a CI runner has.
+CPU_CORES = ("--cpu-cores", "4")
+
+# Blocks a node holds in memory before it saves them. reth's 25 are a second of 50 ms blocks, and a dozen dev
+# nodes syncing one disk that often start five times slower, so each gets 200. A stopping node saves them all.
+PERSISTENCE_THRESHOLD = "--engine.persistence-threshold"
 
 
 def free_port() -> int:
@@ -92,6 +98,12 @@ def run_binary(binary: str, *args: str, timeout: float = 300, env=None) -> subpr
     return done
 
 
+@functools.lru_cache(maxsize=1)
+def node_help() -> str:
+    """``tempo node --help``, to tell which flags this tempo takes."""
+    return run_binary(resolve_tempo_bin(), "node", "--help").stdout
+
+
 def _poll_rpc(
     rpc_url: str, *, timeout: float, want_block: int, want_timestamp: int | None = None, check_alive=None
 ) -> int:
@@ -109,7 +121,7 @@ def _poll_rpc(
                     return w3.eth.chain_id
         except Exception as e:  # noqa: BLE001 - RPC not up yet
             last_err = e
-        time.sleep(0.5)
+        time.sleep(0.1)
     raise TimeoutError(f"tempo RPC {rpc_url} not ready after {timeout}s (last error: {last_err})")
 
 
@@ -221,7 +233,9 @@ def generate_dev_genesis(
 @functools.lru_cache(maxsize=1)
 def default_genesis() -> Path:
     """A dev genesis for a node built without an explicit one, once per process (see generate_dev_genesis)."""
-    return generate_dev_genesis(Path(tempfile.mkdtemp(prefix="tempo-genesis-")))
+    directory = tempfile.mkdtemp(prefix="tempo-genesis-")
+    atexit.register(shutil.rmtree, directory, ignore_errors=True)  # or every worker of every run leaves one
+    return generate_dev_genesis(Path(directory))
 
 
 class TempoNode:
@@ -278,6 +292,7 @@ class TempoNode:
             "--authrpc.port",
             str(self.auth_port),
             "--ipcdisable",  # nodes on one host would share /tmp/reth.ipc
+            *(CPU_CORES if CPU_CORES[0] in node_help() else ()),
         ]
 
     def command(self) -> list[str]:
@@ -311,6 +326,7 @@ class TempoNode:
             FAUCET_TOKEN,
             "--faucet.node-address",
             f"http://127.0.0.1:{self.http_port}",
+            *(() if PERSISTENCE_THRESHOLD in self.extra_args else (PERSISTENCE_THRESHOLD, "200")),
             *self.extra_args,
         ]
 
@@ -457,6 +473,19 @@ def patched_node(base: Path, genesis: Path, patch) -> TempoNode:
     copy = base / "genesis.json"
     copy.write_text(json.dumps(spec))
     return TempoNode(datadir=base / "node0", log_path=base / "node.log", genesis=copy)
+
+
+def activate(node: TempoNode, *forks: str, **config) -> int:
+    """Restart ``node`` with ``forks`` due the next second and ``config`` in its chain config, as a release that
+    schedules them does; returns their time, once a block is past it."""
+    assert node.genesis != default_genesis(), "the default genesis is shared"
+    node.stop()  # first, so that no block is past the activation
+    activation = int(time.time()) + 1
+    spec = json.loads(node.genesis.read_text())
+    spec["config"] |= {re.sub("_(.)", lambda m: m[1].upper(), fork): activation for fork in forks} | config
+    node.genesis.write_text(json.dumps(spec))
+    node.start().wait_for_rpc(want_timestamp=activation)
+    return activation
 
 
 @contextmanager

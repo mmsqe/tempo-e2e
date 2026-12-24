@@ -1,7 +1,6 @@
 """The zone factory (TIP-1091), which this fork gives to the validator registry's owner at genesis or T12."""
 
 import json
-import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -19,14 +18,7 @@ from .abi import (
     ZONE_VERIFIER_ADDRESS,
 )
 from .abi import VALIDATOR_CONFIG_V2 as V2
-from .network import (
-    ACTIVATION_LEAD,
-    TempoNode,
-    fork_schedule,
-    generate_dev_genesis,
-    genesis_alloc,
-    running,
-)
+from .network import TempoNode, activate, fork_schedule, generate_dev_genesis, genesis_alloc, running
 from .utils import (
     FAR_FUTURE,
     ZERO_ADDRESS,
@@ -57,15 +49,15 @@ def genesis_owner(genesis: Path) -> str:
 @contextmanager
 def past_t12(base: Path, *, zone_owner: str = UPSTREAM_ZONE_OWNER, next_zone_id: int = 1, **options):
     """A testnet-like node, its factory on ``zone_owner`` with ``next_zone_id`` before T12, yielded at T12."""
-    activation = int(time.time()) + ACTIVATION_LEAD
-    schedule = fork_schedule("t12_time", activation)
-    genesis = generate_dev_genesis(base, fork_times=schedule, zone_owner=zone_owner, **options)
+    held = fork_schedule("t12_time", FAR_FUTURE)
+    genesis = generate_dev_genesis(base, fork_times=held, zone_owner=zone_owner, **options)
     launch = json.loads(genesis.read_text())
     storage, slot = launch["alloc"][ZONE_FACTORY_ADDRESS.lower()]["storage"], f"0x{0:064x}"
     storage[slot] = f"0x{int(storage[slot], 16) >> 32 << 32 | next_zone_id:064x}"
     genesis.write_text(json.dumps(launch))
     node = TempoNode(datadir=base / "node0", log_path=base / "node.log", genesis=genesis)
-    with running(node, timeout=ACTIVATION_LEAD + 90, want_timestamp=activation):
+    with running(node):
+        activate(node, *held)
         yield node
 
 
