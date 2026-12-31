@@ -137,15 +137,6 @@ class TestQueries:
         assert ids(await search(w3, f"nx-{tag}-100%-safety", "exact")) == set()
         assert ids(await search(w3, f"{tag}-100%-safe", "contains")) == {wild}
 
-    async def test_a_contains_shorter_than_a_trigram_is_answered(self, w3, chain_id, funded_account):
-        """A trigram index refuses a contains under three characters. This one scans."""
-        tag = secrets.token_hex(3)
-        registry = await new_registry(w3, chain_id, funded_account, f"nx-{tag}-zz")
-        await indexed(w3, registry)
-
-        for short in ("z", "zz"):
-            assert registry in ids(await search(w3, short, "contains", limit=200)), short
-
     async def test_a_page_is_cut_by_offset_and_limit(self, w3):
         """The seed fixture's three us-ca names, which is enough to page."""
         whole = [r["id"] for r in await search(w3, "us-ca", "prefix")]
@@ -177,6 +168,10 @@ class TestRefusals:
             {"name": "us", "mode": "regex"},
             {"name": "us", "key": "0x01"},
             {"name": "us", "key": "0x0000000000000001", "offset": 1},
+            # Too short to seek, too deep to page by offset, longer than any name.
+            {"name": "us", "mode": "contains"},
+            {"name": "us", "offset": 2001},
+            {"name": "u" * 129},
         ):
             response = await w3.provider.make_request("anchoring_searchRegistriesByName", [params])
             assert response["error"]["code"] == -32602, response
